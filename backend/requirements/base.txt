@@ -9,3 +9,4 @@ openpyxl>=3.1
 defusedxml>=0.7
 psycopg[binary]>=3.2
 django-storages[s3]>=1.14
+requests>=2.32,<3

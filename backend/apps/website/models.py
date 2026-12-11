@@ -2,6 +2,7 @@ from django.core.exceptions import ValidationError
 from django.core.validators import RegexValidator
 from django.db import models
 from django.db.models import Q
+from django.db.models.functions import Lower
 
 from apps.core.models import TimeStampedModel
 
@@ -97,3 +98,86 @@ class SiteSettings(TimeStampedModel):
         """The settings for editing: creates the row on first use."""
         instance, _ = cls.objects.get_or_create(pk=SINGLETON_ID)
         return instance
+
+class DeliveryZone(TimeStampedModel):
+    """A geographical area served by the shop."""
+
+    name = models.CharField(max_length=120)
+    is_active = models.BooleanField(default=True, db_index=True)
+    sort_order = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ["sort_order", "name"]
+        verbose_name = "delivery zone"
+        verbose_name_plural = "delivery zones"
+
+        constraints = [
+            models.UniqueConstraint(
+                Lower("name"),
+                name="delivery_zone_name_ci_uniq",
+            ),
+        ]
+
+    def __str__(self):
+        return self.name
+
+
+class DeliveryLocation(TimeStampedModel):
+    """A customer-selectable location and its delivery pricing."""
+
+    zone = models.ForeignKey(
+        DeliveryZone,
+        on_delete=models.PROTECT,
+        related_name="locations",
+    )
+    name = models.CharField(max_length=120)
+
+    delivery_fee = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=0,
+    )
+    free_delivery_threshold = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        help_text=(
+            "Optional minimum product subtotal for free delivery. "
+            "Leave blank when free delivery is not offered."
+        ),
+    )
+
+    is_active = models.BooleanField(default=True, db_index=True)
+    sort_order = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ["sort_order", "name"]
+        verbose_name = "delivery location"
+        verbose_name_plural = "delivery locations"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["zone", "name"],
+                name="delivery_location_zone_name_uniq",
+            ),
+            models.CheckConstraint(
+                condition=Q(delivery_fee__gte=0),
+                name="delivery_location_fee_gte_0",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(free_delivery_threshold__isnull=True)
+                    | Q(free_delivery_threshold__gte=0)
+                ),
+                name="delivery_location_threshold_gte_0",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["zone", "is_active", "sort_order"],
+                name="delivery_location_active_idx",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.zone.name} - {self.name}"

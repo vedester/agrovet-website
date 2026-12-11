@@ -56,6 +56,24 @@ export function getOrdersApiError(error: unknown, action: string) {
       };
     }
 
+    if (error.status === 409) {
+      return {
+        message: "The order's payment state has changed. Refresh its details before taking another action.",
+        status: 409,
+      };
+    }
+
+    if (
+      error.status === 502 ||
+      error.status === 503 ||
+      error.status === 504
+    ) {
+      return {
+        message: "The M-Pesa service is temporarily unavailable. Refresh the order before retrying.",
+        status: 503,
+      };
+    }
+
     if (error.status === 429) {
       return {
         message: "Too many requests. Please wait and try again.",

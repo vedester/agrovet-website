@@ -17,6 +17,7 @@ const productFields = {
   pack_size: z.string(),
   price: z.string().regex(PRICE_PATTERN),
   is_in_stock: z.boolean(),
+  purchasable: z.boolean(),
   requires_advice: z.boolean(),
   is_featured: z.boolean(),
 };

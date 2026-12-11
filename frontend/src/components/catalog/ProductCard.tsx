@@ -27,7 +27,11 @@ export default function ProductCard({ product }: { product: ProductSummary }) {
           <PhotoPlaceholder />
         )}
 
-        <StockBadge inStock={product.inStock} className="absolute top-3 left-3" />
+        <StockBadge
+          inStock={product.inStock}
+          purchasable={product.purchasable}
+          className="absolute top-3 left-3"
+        />
 
         {product.featured && (
           <span className="absolute top-3 right-3 rounded-pill bg-white px-3 py-1 text-xs font-bold text-brand-800 shadow-soft">

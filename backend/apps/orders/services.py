@@ -7,7 +7,7 @@ from apps.inventory.services import (
     release_order_stock,
     reserve_order_stock,
 )
-from apps.orders.models import Order, OrderStatusHistory
+from apps.orders.models import Order, OrderStatusHistory, Payment
 
 
 ALLOWED_TRANSITIONS = {
@@ -66,6 +66,10 @@ def transition_order_status(
 
     current_status = order.status
 
+    # Remember whether checkout or an earlier operation already confirmed
+    # the delivery fee. This value must not change during this transition.
+    delivery_fee_was_confirmed = order.delivery_fee_confirmed
+
     allowed = ALLOWED_TRANSITIONS.get(current_status, set())
 
     if to_status not in allowed:
@@ -83,13 +87,75 @@ def transition_order_status(
             "A reason is required when rejecting or cancelling an order."
         )
 
+    # Never release stock or reject/cancel an order while a payment
+    # is pending or has succeeded. Check every attempt, not only the
+    # latest one: a newer failed attempt must not hide an older success.
+    if to_status in {
+        Order.Status.REJECTED,
+        Order.Status.CANCELLED,
+    }:
+        unresolved_payment_exists = order.payments.filter(
+            status__in=[
+                Payment.Status.PENDING,
+                Payment.Status.SUCCESSFUL,
+            ]
+        ).exists()
+
+        if (
+            order.payment_status in {
+                Order.PaymentStatus.PENDING,
+                Order.PaymentStatus.PAID,
+            }
+            or unresolved_payment_exists
+        ):
+            raise ValidationError(
+                "This order has a pending or successful payment attempt. "
+                "Reconcile or review the payment before rejecting or "
+                "cancelling it."
+            )
+
+    if (
+        to_status == Order.Status.CONFIRMED
+        and order.payment_timing == Order.PaymentTiming.UPFRONT
+        and order.payment_status != Order.PaymentStatus.PAID
+    ):
+        raise ValidationError(
+            "Upfront payment must be verified before confirming this order."
+        )
+
+    # M-Pesa payments collected at handover must be verified before
+    # an order can be marked complete.
+    if (
+        to_status == Order.Status.COMPLETED
+        and order.payment_method == Order.PaymentMethod.MPESA
+        and order.payment_timing == Order.PaymentTiming.ON_DELIVERY
+        and order.payment_status != Order.PaymentStatus.PAID
+    ):
+        raise ValidationError(
+            "Verify the M-Pesa payment before completing this order."
+        )
+
     now = timezone.now()
 
-    # Confirmation requires the seller to calculate and provide
-    # the delivery fee before the order can be approved.
-    if to_status == Order.Status.CONFIRMED and delivery_fee is None:
+    # Legacy/manual orders still require the seller to provide a delivery
+    # fee. Checkout orders already have a server-calculated confirmed fee.
+    if (
+        to_status == Order.Status.CONFIRMED
+        and not delivery_fee_was_confirmed
+        and delivery_fee is None
+    ):
         raise ValidationError(
             "Enter the delivery fee before confirming this order."
+        )
+
+    # Do not allow an already-confirmed checkout fee to be overwritten.
+    if (
+        to_status == Order.Status.CONFIRMED
+        and delivery_fee_was_confirmed
+        and delivery_fee is not None
+    ):
+        raise ValidationError(
+            "The delivery fee was already confirmed and cannot be changed."
         )
 
     # Confirming an order reserves tracked stock.
@@ -103,9 +169,12 @@ def transition_order_status(
 
         order.confirmed_by = actor
         order.confirmed_at = now
-        order.delivery_fee = delivery_fee
-        order.delivery_fee_confirmed = True
-        order.total_amount = order.subtotal + delivery_fee
+
+        # Only legacy/manual orders need their fee and total set here.
+        if not delivery_fee_was_confirmed:
+            order.delivery_fee = delivery_fee
+            order.delivery_fee_confirmed = True
+            order.total_amount = order.subtotal + delivery_fee
 
     # Rejection and cancellation release any active reservations.
     if to_status in {
@@ -156,10 +225,15 @@ def transition_order_status(
         update_fields.extend([
             "confirmed_by",
             "confirmed_at",
-            "delivery_fee",
-            "delivery_fee_confirmed",
-            "total_amount",
         ])
+
+        # Save fee-related fields only when confirmation actually set them.
+        if not delivery_fee_was_confirmed:
+            update_fields.extend([
+                "delivery_fee",
+                "delivery_fee_confirmed",
+                "total_amount",
+            ])
 
     if to_status == Order.Status.DELIVERED:
         update_fields.append("delivered_at")

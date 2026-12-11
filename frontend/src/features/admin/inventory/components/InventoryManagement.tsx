@@ -1,3 +1,4 @@
+// frontend/src/features/admin/inventory/components/InventoryManagement.tsx
 "use client";
 
 import { useCallback, useEffect, useState } from "react";

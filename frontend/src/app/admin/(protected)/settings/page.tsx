@@ -1,7 +1,13 @@
+import DeliverySettings from "@/features/admin/settings/components/DeliverySettings";
 import SiteSettingsForm from "@/features/admin/settings/components/SiteSettingsForm";
 
 export const instant = false;
 
 export default function AdminSettingsPage() {
-  return <SiteSettingsForm />;
+  return (
+    <div className="space-y-8">
+      <SiteSettingsForm />
+      <DeliverySettings />
+    </div>
+  );
 }

@@ -43,15 +43,17 @@ export default function AddToCartButton({
     <button
       type="button"
       onClick={handleAdd}
-      disabled={!product.inStock}
+      disabled={!product.purchasable}
       className={`inline-flex min-h-11 items-center justify-center gap-2 rounded-pill bg-brand-800 px-5 py-3 text-sm font-bold text-white transition-colors hover:bg-brand-700 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600 focus-visible:outline-2 focus-visible:outline-offset-3 focus-visible:outline-accent-500 ${className}`}
     >
       <span aria-hidden="true">{added ? "✓" : "+"}</span>
       {added
         ? "Added to cart"
-        : product.inStock
+        : product.purchasable
           ? "Add to cart"
-          : "Out of stock"}
+          : product.inStock
+            ? "Enquiry only"
+            : "Out of stock"}
     </button>
   );
 }

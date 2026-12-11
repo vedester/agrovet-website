@@ -87,7 +87,7 @@ async function ProductContent({ params }: ProductPageProps) {
           <ProductGallery photos={product.photos} productName={product.name} />
 
           <div>
-            <StockBadge inStock={product.inStock} />
+            <StockBadge inStock={product.inStock} purchasable={product.purchasable} />
 
             <h1 className="mt-4 font-display text-3xl font-semibold text-brand-900 sm:text-4xl">
               {product.name}
@@ -155,9 +155,9 @@ async function ProductContent({ params }: ProductPageProps) {
 
             {/* Transparent order expectations */}
             <p className="mt-4 text-xs leading-5 text-ink-soft">
-              Sending an enquiry does not place or confirm an order. Your order is only accepted
-              after our team confirms availability, final pricing and the collection or delivery
-              arrangements.
+              A WhatsApp enquiry does not place an order. At checkout, the system checks and
+              reserves tracked stock and recalculates product prices and delivery charges. The
+              shop then reviews your order and confirms fulfilment arrangements.
             </p>
 
             {settings.orderNote && (

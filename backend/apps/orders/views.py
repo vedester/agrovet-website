@@ -1,4 +1,8 @@
+
+from datetime import timedelta
+
 from django.db.models import Count, Q
+from django.utils import timezone
 from django.shortcuts import get_object_or_404
 from django.core.exceptions import ValidationError as DjangoValidationError
 
@@ -26,6 +30,7 @@ class StaffOrderListView(generics.ListAPIView):
                 "customer",
                 "confirmed_by",
             )
+            .prefetch_related("payments")
             .annotate(item_count=Count("items", distinct=True))
             .order_by("-created_at", "-id")
         )
@@ -39,6 +44,29 @@ class StaffOrderListView(generics.ListAPIView):
 
         if payment_status:
             queryset = queryset.filter(payment_status=payment_status)
+
+        overdue = self.request.query_params.get("overdue")
+
+        if overdue:
+            now = timezone.now()
+
+            if overdue == "warning":
+                queryset = queryset.filter(
+                    status=Order.Status.PENDING_CONFIRMATION,
+                    created_at__lte=now - timedelta(hours=24),
+                    created_at__gt=now - timedelta(hours=48),
+                )
+            elif overdue == "escalated":
+                queryset = queryset.filter(
+                    status=Order.Status.PENDING_CONFIRMATION,
+                    created_at__lte=now - timedelta(hours=48),
+                )
+            else:
+                raise serializers.ValidationError({
+                    "overdue": (
+                        "Use 'warning' or 'escalated' for the overdue filter."
+                    )
+                })
 
         if search:
             queryset = queryset.filter(
@@ -62,6 +90,7 @@ class StaffOrderDetailView(generics.RetrieveAPIView):
         .prefetch_related(
             "items",
             "status_history__actor",
+            "payments",
         )
     )
 
@@ -72,7 +101,10 @@ class StaffOrderTransitionView(APIView):
     def post(self, request, pk):
         order = get_object_or_404(Order, pk=pk)
 
-        serializer = OrderStatusTransitionSerializer(data=request.data)
+        serializer = OrderStatusTransitionSerializer(
+            data=request.data,
+            context={"order": order},
+        )
         serializer.is_valid(raise_exception=True)
 
         data = serializer.validated_data
@@ -99,6 +131,7 @@ class StaffOrderTransitionView(APIView):
             .prefetch_related(
                 "items",
                 "status_history__actor",
+                "payments",
             )
             .get(pk=updated_order.pk)
         )

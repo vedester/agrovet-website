@@ -17,11 +17,24 @@ describe("catalogue mappers", () => {
     expect(card.price).toEqual({ cents: 450000, label: "KES 4,500" });
     expect(card.packSize).toBe("50 kg bag");
     expect(card.inStock).toBe(false);
+    expect(card.purchasable).toBe(false);
     expect(card.cover).toEqual({
       id: 1,
       src: "/media/products/7/a.webp",
       alt: "DAP Fertilizer",
     });
+  });
+
+  it("keeps manually managed products enquiry-only", () => {
+    const wire = {
+      ...productCardWire,
+      is_in_stock: true,
+      purchasable: false,
+    };
+    const product = mapProductSummary(productSummarySchema.parse(wire));
+
+    expect(product.inStock).toBe(true);
+    expect(product.purchasable).toBe(false);
   });
 
   it("maps a product page and drops photos that are not under /media/", () => {

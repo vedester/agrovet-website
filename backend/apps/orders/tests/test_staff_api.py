@@ -1,11 +1,13 @@
+from datetime import timedelta
 from decimal import Decimal
 
 import pytest
+from django.utils import timezone
 from rest_framework.test import APIClient
 
 from apps.catalog.tests.helpers import make_product
 from apps.inventory.models import InventoryMovement, StockReservation
-from apps.orders.models import Order, OrderItem, OrderStatusHistory
+from apps.orders.models import Order, OrderItem, OrderStatusHistory, Payment
 
 
 pytestmark = pytest.mark.django_db
@@ -54,7 +56,8 @@ def product(category):
     )
 
 
-def make_order(customer, product, *, quantity=2, stock_tracked=True):
+def make_order(customer, product, *, quantity=2, stock_tracked=True,
+    payment_timing=Order.PaymentTiming.ON_DELIVERY,):
     order = Order.objects.create(
         customer=customer,
         customer_name="Test Customer",
@@ -63,6 +66,7 @@ def make_order(customer, product, *, quantity=2, stock_tracked=True):
         delivery_address="Juja, Kenya",
         delivery_instructions="Call on arrival",
         payment_method=Order.PaymentMethod.MPESA,
+        payment_timing=payment_timing,
         subtotal=Decimal("200.00"),
         delivery_fee=Decimal("50.00"),
         total_amount=Decimal("250.00"),
@@ -248,6 +252,104 @@ def test_staff_can_confirm_order_and_reserve_stock(
     ).exists()
 
 
+def test_upfront_unpaid_order_cannot_be_confirmed(
+    staff_client, customer, product
+):
+    product.stock_quantity = 10
+    product.save(update_fields=["stock_quantity"])
+
+    order, _ = make_order(
+        customer,
+        product,
+        payment_timing=Order.PaymentTiming.UPFRONT,
+    )
+
+    response = staff_client.post(
+        f"{ORDERS_URL}{order.id}/transition/",
+        {
+            "to_status": Order.Status.CONFIRMED,
+            "delivery_fee": "75.00",
+        },
+        format="json",
+    )
+
+    assert response.status_code == 400
+    assert "Upfront payment must be verified" in str(response.data)
+
+    order.refresh_from_db()
+
+    assert order.status == Order.Status.PENDING_CONFIRMATION
+    assert order.payment_status == Order.PaymentStatus.UNPAID
+    assert not StockReservation.objects.filter(order=order).exists()
+    assert not OrderStatusHistory.objects.filter(order=order).exists()
+
+
+def test_upfront_paid_order_can_be_confirmed_without_changing_fee(
+    staff_client, staff_user, customer, product
+):
+    product.stock_quantity = 10
+    product.save(update_fields=["stock_quantity"])
+
+    order, item = make_order(
+        customer,
+        product,
+        payment_timing=Order.PaymentTiming.UPFRONT,
+    )
+
+    order.delivery_fee_confirmed = True
+    order.payment_status = Order.PaymentStatus.PAID
+    order.save(
+        update_fields=["delivery_fee_confirmed", "payment_status"]
+    )
+
+    response = staff_client.post(
+        f"{ORDERS_URL}{order.id}/transition/",
+        {"to_status": Order.Status.CONFIRMED},
+        format="json",
+    )
+
+    assert response.status_code == 200, response.data
+
+    order.refresh_from_db()
+
+    assert order.status == Order.Status.CONFIRMED
+    assert order.confirmed_by_id == staff_user.id
+    assert order.payment_status == Order.PaymentStatus.PAID
+    assert order.delivery_fee == Decimal("50.00")
+    assert order.total_amount == Decimal("250.00")
+    assert StockReservation.objects.filter(
+        order_item=item,
+        status=StockReservation.Status.ACTIVE,
+    ).exists()
+
+
+def test_on_delivery_unpaid_order_can_be_confirmed(
+    staff_client, customer, product
+):
+    product.stock_quantity = 10
+    product.save(update_fields=["stock_quantity"])
+
+    order, _ = make_order(
+        customer,
+        product,
+        payment_timing=Order.PaymentTiming.ON_DELIVERY,
+    )
+
+    order.delivery_fee_confirmed = True
+    order.save(update_fields=["delivery_fee_confirmed"])
+
+    response = staff_client.post(
+        f"{ORDERS_URL}{order.id}/transition/",
+        {"to_status": Order.Status.CONFIRMED},
+        format="json",
+    )
+
+    assert response.status_code == 200, response.data
+
+    order.refresh_from_db()
+
+    assert order.status == Order.Status.CONFIRMED
+    assert order.payment_status == Order.PaymentStatus.UNPAID
 def test_confirmation_requires_delivery_fee(
     staff_client, customer, product
 ):
@@ -438,6 +540,242 @@ def test_mixed_order_reserves_only_tracked_items(
     assert StockReservation.objects.filter(order=order).count() == 1
 
 
+@pytest.mark.parametrize(
+    "to_status",
+    [Order.Status.REJECTED, Order.Status.CANCELLED],
+)
+def test_pending_payment_blocks_rejection_and_cancellation(
+    staff_client, staff_user, customer, product, to_status
+):
+    product.stock_quantity = 10
+    product.save(update_fields=["stock_quantity"])
+    order, item = make_order(customer, product, quantity=3)
+
+    if to_status == Order.Status.CANCELLED:
+        confirmed = staff_client.post(
+            f"{ORDERS_URL}{order.id}/transition/",
+            {
+                "to_status": Order.Status.CONFIRMED,
+                "delivery_fee": "50.00",
+            },
+            format="json",
+        )
+        assert confirmed.status_code == 200, confirmed.data
+    else:
+        from apps.inventory.services import reserve_order_stock
+
+        reserve_order_stock(order_id=order.id, actor=staff_user)
+
+    Payment.objects.create(
+        order=order,
+        amount=order.total_amount,
+        phone_number="254712345678",
+        status=Payment.Status.PENDING,
+        merchant_request_id=f"pending-merchant-{order.id}",
+        checkout_request_id=f"pending-checkout-{order.id}",
+    )
+    order.payment_status = Order.PaymentStatus.PENDING
+    order.save(update_fields=["payment_status"])
+
+    response = staff_client.post(
+        f"{ORDERS_URL}{order.id}/transition/",
+        {
+            "to_status": to_status,
+            "note": "Attempted order closure.",
+        },
+        format="json",
+    )
+
+    assert response.status_code == 400, response.data
+
+    order.refresh_from_db()
+    assert order.status != to_status
+    assert StockReservation.objects.filter(
+        order_item=item,
+        status=StockReservation.Status.ACTIVE,
+    ).exists()
+
+
+def test_successful_payment_attempt_blocks_rejection(
+    staff_client, customer, product
+):
+    order, _ = make_order(customer, product)
+
+    Payment.objects.create(
+        order=order,
+        amount=order.total_amount,
+        phone_number="254712345678",
+        status=Payment.Status.SUCCESSFUL,
+        merchant_request_id=f"success-merchant-{order.id}",
+        checkout_request_id=f"success-checkout-{order.id}",
+    )
+    order.payment_status = Order.PaymentStatus.PAID
+    order.save(update_fields=["payment_status"])
+
+    response = staff_client.post(
+        f"{ORDERS_URL}{order.id}/transition/",
+        {
+            "to_status": Order.Status.REJECTED,
+            "note": "Attempted rejection.",
+        },
+        format="json",
+    )
+
+    assert response.status_code == 400, response.data
+
+    order.refresh_from_db()
+    assert order.status == Order.Status.PENDING_CONFIRMATION
+
+
+def test_older_successful_attempt_is_not_hidden_by_latest_failure(
+    staff_client, customer, product
+):
+    order, _ = make_order(customer, product)
+
+    Payment.objects.create(
+        order=order,
+        amount=order.total_amount,
+        phone_number="254712345678",
+        status=Payment.Status.SUCCESSFUL,
+        merchant_request_id=f"old-success-merchant-{order.id}",
+        checkout_request_id=f"old-success-checkout-{order.id}",
+    )
+    Payment.objects.create(
+        order=order,
+        amount=order.total_amount,
+        phone_number="254712345678",
+        status=Payment.Status.FAILED,
+        merchant_request_id=f"new-failed-merchant-{order.id}",
+        checkout_request_id=f"new-failed-checkout-{order.id}",
+    )
+
+    order.payment_status = Order.PaymentStatus.FAILED
+    order.save(update_fields=["payment_status"])
+
+    response = staff_client.post(
+        f"{ORDERS_URL}{order.id}/transition/",
+        {
+            "to_status": Order.Status.REJECTED,
+            "note": "Attempted rejection.",
+        },
+        format="json",
+    )
+
+    assert response.status_code == 400, response.data
+
+    order.refresh_from_db()
+    assert order.status == Order.Status.PENDING_CONFIRMATION
+
+
+def test_failed_only_payment_attempt_allows_cancellation(
+    staff_client, customer, product
+):
+    order, _ = make_order(customer, product)
+
+    Payment.objects.create(
+        order=order,
+        amount=order.total_amount,
+        phone_number="254712345678",
+        status=Payment.Status.FAILED,
+        merchant_request_id=f"failed-merchant-{order.id}",
+        checkout_request_id=f"failed-checkout-{order.id}",
+    )
+    order.payment_status = Order.PaymentStatus.FAILED
+    order.save(update_fields=["payment_status"])
+
+    response = staff_client.post(
+        f"{ORDERS_URL}{order.id}/transition/",
+        {
+            "to_status": Order.Status.CANCELLED,
+            "note": "Payment attempt failed.",
+        },
+        format="json",
+    )
+
+    assert response.status_code == 200, response.data
+
+    order.refresh_from_db()
+    assert order.status == Order.Status.CANCELLED
+
+
+def test_review_age_levels_use_24_and_48_hour_thresholds(
+    staff_client, customer, product
+):
+    now = timezone.now()
+    normal, _ = make_order(customer, product)
+    warning, _ = make_order(customer, product)
+    escalated, _ = make_order(customer, product)
+
+    Order.objects.filter(pk=normal.pk).update(
+        created_at=now - timedelta(hours=23)
+    )
+    Order.objects.filter(pk=warning.pk).update(
+        created_at=now - timedelta(hours=24)
+    )
+    Order.objects.filter(pk=escalated.pk).update(
+        created_at=now - timedelta(hours=48)
+    )
+
+    response = staff_client.get(ORDERS_URL)
+
+    assert response.status_code == 200
+    levels = {
+        item["id"]: item["review_age_level"]
+        for item in response.data["results"]
+    }
+
+    assert levels[normal.id] == "normal"
+    assert levels[warning.id] == "warning"
+    assert levels[escalated.id] == "escalated"
+
+
+def test_overdue_filter_applies_before_pagination(
+    staff_client, customer, product
+):
+    normal, _ = make_order(customer, product)
+    warning, _ = make_order(customer, product)
+    escalated, _ = make_order(customer, product)
+
+    now = timezone.now()
+
+    Order.objects.filter(pk=normal.pk).update(
+        created_at=now - timedelta(hours=10)
+    )
+    Order.objects.filter(pk=warning.pk).update(
+        created_at=now - timedelta(hours=30)
+    )
+    Order.objects.filter(pk=escalated.pk).update(
+        created_at=now - timedelta(hours=50)
+    )
+
+    warning_response = staff_client.get(
+        ORDERS_URL,
+        {"overdue": "warning", "page_size": 1},
+    )
+    escalated_response = staff_client.get(
+        ORDERS_URL,
+        {"overdue": "escalated"},
+    )
+
+    assert warning_response.status_code == 200
+    assert warning_response.data["count"] == 1
+    assert len(warning_response.data["results"]) == 1
+    assert warning_response.data["results"][0]["id"] == warning.id
+
+    assert escalated_response.status_code == 200
+    assert escalated_response.data["count"] == 1
+    assert escalated_response.data["results"][0]["id"] == escalated.id
+
+
+def test_invalid_overdue_filter_is_rejected(staff_client):
+    response = staff_client.get(
+        ORDERS_URL,
+        {"overdue": "invalid"},
+    )
+
+    assert response.status_code == 400
+
+
 def test_rejection_requires_reason_and_records_it(
     staff_client, customer, product
 ):
@@ -608,3 +946,250 @@ def test_transition_does_not_allow_payment_status_changes(
 
     order.refresh_from_db()
     assert order.payment_status == Order.PaymentStatus.UNPAID
+
+
+def make_delivery_payment_order(customer, product):
+    order, item = make_order(customer, product)
+
+    order.payment_timing = Order.PaymentTiming.ON_DELIVERY
+    order.status = Order.Status.DELIVERED
+    order.delivery_fee_confirmed = True
+    order.save(
+        update_fields=[
+            "payment_timing",
+            "status",
+            "delivery_fee_confirmed",
+        ]
+    )
+
+    return order, item
+
+
+def test_unpaid_on_delivery_mpesa_order_cannot_be_completed(
+    staff_client, customer, product
+):
+    order, _ = make_delivery_payment_order(customer, product)
+
+    response = staff_client.post(
+        f"{ORDERS_URL}{order.id}/transition/",
+        {"to_status": Order.Status.COMPLETED},
+        format="json",
+    )
+
+    assert response.status_code == 400, response.data
+
+    order.refresh_from_db()
+    assert order.status == Order.Status.DELIVERED
+    assert order.payment_status == Order.PaymentStatus.UNPAID
+    assert order.completed_at is None
+    assert not OrderStatusHistory.objects.filter(order=order).exists()
+
+
+def test_paid_on_delivery_mpesa_order_can_be_completed(
+    staff_client, customer, product
+):
+    order, _ = make_delivery_payment_order(customer, product)
+    order.payment_status = Order.PaymentStatus.PAID
+    order.save(update_fields=["payment_status"])
+
+    response = staff_client.post(
+        f"{ORDERS_URL}{order.id}/transition/",
+        {"to_status": Order.Status.COMPLETED},
+        format="json",
+    )
+
+    assert response.status_code == 200, response.data
+
+    order.refresh_from_db()
+    assert order.status == Order.Status.COMPLETED
+    assert order.payment_status == Order.PaymentStatus.PAID
+    assert order.completed_at is not None
+    assert OrderStatusHistory.objects.filter(
+        order=order,
+        from_status=Order.Status.DELIVERED,
+        to_status=Order.Status.COMPLETED,
+    ).exists()
+
+
+def test_staff_can_request_mpesa_payment_after_delivery(
+    staff_client, customer, product, monkeypatch
+):
+    order, _ = make_delivery_payment_order(customer, product)
+    captured = {}
+
+    monkeypatch.setattr(
+        "apps.orders.payment_views.validate_configuration",
+        lambda: None,
+    )
+
+    def fake_stk_push(**kwargs):
+        captured.update(kwargs)
+        return {
+            "merchant_request_id": "delivery-merchant-123",
+            "checkout_request_id": "delivery-checkout-123",
+            "customer_message": "Payment request accepted.",
+        }
+
+    monkeypatch.setattr(
+        "apps.orders.payment_views.initiate_stk_push",
+        fake_stk_push,
+    )
+
+    response = staff_client.post(
+        f"{ORDERS_URL}{order.id}/payment/request/",
+        {},
+        format="json",
+    )
+
+    assert response.status_code == 202, response.data
+
+    payment = Payment.objects.get(order=order)
+
+    assert payment.amount == Decimal("250.00")
+    assert payment.phone_number == "254712345678"
+    assert payment.status == Payment.Status.PENDING
+    assert payment.merchant_request_id == "delivery-merchant-123"
+    assert payment.checkout_request_id == "delivery-checkout-123"
+
+    order.refresh_from_db()
+
+    assert order.payment_status == Order.PaymentStatus.PENDING
+    assert order.status == Order.Status.DELIVERED
+
+    assert captured == {
+        "phone_number": "254712345678",
+        "amount": Decimal("250.00"),
+        "account_reference": "AGV" + order.reference[-9:],
+        "description": f"Order {order.reference}",
+    }
+
+
+def test_staff_cannot_request_payment_before_delivery(
+    staff_client, customer, product, monkeypatch
+):
+    order, _ = make_delivery_payment_order(customer, product)
+    order.status = Order.Status.PROCESSING
+    order.save(update_fields=["status"])
+
+    monkeypatch.setattr(
+        "apps.orders.payment_views.initiate_stk_push",
+        lambda **kwargs: pytest.fail(
+            "STK Push must not be initiated before delivery."
+        ),
+    )
+
+    response = staff_client.post(
+        f"{ORDERS_URL}{order.id}/payment/request/",
+        {},
+        format="json",
+    )
+
+    assert response.status_code == 400
+    assert Payment.objects.filter(order=order).count() == 0
+
+    order.refresh_from_db()
+    assert order.payment_status == Order.PaymentStatus.UNPAID
+
+
+def test_staff_cannot_use_delivery_payment_for_upfront_order(
+    staff_client, customer, product, monkeypatch
+):
+    order, _ = make_delivery_payment_order(customer, product)
+    order.payment_timing = Order.PaymentTiming.UPFRONT
+    order.save(update_fields=["payment_timing"])
+
+    monkeypatch.setattr(
+        "apps.orders.payment_views.initiate_stk_push",
+        lambda **kwargs: pytest.fail(
+            "Upfront orders must not use the delivery payment endpoint."
+        ),
+    )
+
+    response = staff_client.post(
+        f"{ORDERS_URL}{order.id}/payment/request/",
+        {},
+        format="json",
+    )
+
+    assert response.status_code == 400
+    assert Payment.objects.filter(order=order).count() == 0
+
+
+def test_staff_cannot_request_duplicate_pending_delivery_payment(
+    staff_client, customer, product, monkeypatch
+):
+    order, _ = make_delivery_payment_order(customer, product)
+    order.payment_status = Order.PaymentStatus.PENDING
+    order.save(update_fields=["payment_status"])
+
+    Payment.objects.create(
+        order=order,
+        amount=order.total_amount,
+        phone_number="254712345678",
+        status=Payment.Status.PENDING,
+        merchant_request_id="existing-merchant",
+        checkout_request_id="existing-checkout",
+    )
+
+    monkeypatch.setattr(
+        "apps.orders.payment_views.initiate_stk_push",
+        lambda **kwargs: pytest.fail(
+            "A second STK Push must not be initiated."
+        ),
+    )
+
+    response = staff_client.post(
+        f"{ORDERS_URL}{order.id}/payment/request/",
+        {},
+        format="json",
+    )
+
+    assert response.status_code == 409
+    assert Payment.objects.filter(order=order).count() == 1
+
+
+def test_staff_reconciliation_marks_delivery_payment_paid_without_changing_status(
+    staff_client, customer, product, monkeypatch
+):
+    order, _ = make_delivery_payment_order(customer, product)
+    order.payment_status = Order.PaymentStatus.PENDING
+    order.save(update_fields=["payment_status"])
+
+    payment = Payment.objects.create(
+        order=order,
+        amount=order.total_amount,
+        phone_number="254712345678",
+        status=Payment.Status.PENDING,
+        merchant_request_id="delivery-merchant-123",
+        checkout_request_id="delivery-checkout-123",
+        callback_result_code="0",
+        callback_amount=Decimal("250.00"),
+        callback_phone_number="254712345678",
+        callback_receipt_number="QWE123ABC",
+    )
+
+    monkeypatch.setattr(
+        "apps.orders.payment_views.query_stk_push",
+        lambda checkout_request_id: {
+            "merchant_request_id": "delivery-merchant-123",
+            "checkout_request_id": "delivery-checkout-123",
+            "result_code": "0",
+            "result_description": "The service request is processed successfully.",
+        },
+    )
+
+    response = staff_client.post(
+        f"{ORDERS_URL}{order.id}/payment/reconcile/",
+        {},
+        format="json",
+    )
+
+    assert response.status_code == 200, response.data
+
+    payment.refresh_from_db()
+    order.refresh_from_db()
+
+    assert payment.status == Payment.Status.SUCCESSFUL
+    assert payment.mpesa_receipt_number == "QWE123ABC"
+    assert order.payment_status == Order.PaymentStatus.PAID
+    assert order.status == Order.Status.DELIVERED

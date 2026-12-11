@@ -1,9 +1,22 @@
 """Read-side queries for the public storefront.
 
-The visibility rule lives here and nowhere else: a product is public only when
-the product, its category, and its parent category (if any) are all active.
+A product is public only when its product/category hierarchy is active
+and it has either manually managed availability or tracked stock remaining
+after active reservations.
 """
-from django.db.models import Count, Q
+from django.db.models import (
+    Count,
+    F,
+    IntegerField,
+    OuterRef,
+    Q,
+    Subquery,
+    Sum,
+    Value,
+)
+from django.db.models.functions import Coalesce
+
+from apps.inventory.models import StockReservation
 
 from .models import Category, Product
 
@@ -15,8 +28,37 @@ def public_categories():
 
 
 def public_products():
-    return Product.objects.filter(is_active=True, category__is_active=True).filter(
-        Q(category__parent__isnull=True) | Q(category__parent__is_active=True)
+    active_reservations = (
+        StockReservation.objects.filter(
+            product_id=OuterRef("pk"),
+            status=StockReservation.Status.ACTIVE,
+        )
+        .order_by()
+        .values("product_id")
+        .annotate(total=Sum("quantity"))
+        .values("total")
+    )
+
+    queryset = Product.objects.annotate(
+        _active_reserved_quantity=Coalesce(
+            Subquery(active_reservations, output_field=IntegerField()),
+            Value(0),
+            output_field=IntegerField(),
+        )
+    ).annotate(
+        _available_stock=F("stock_quantity") - F("_active_reserved_quantity")
+    )
+
+    return (
+        queryset.filter(is_active=True, category__is_active=True)
+        .filter(
+            Q(category__parent__isnull=True)
+            | Q(category__parent__is_active=True)
+        )
+        .filter(
+            Q(stock_quantity__isnull=True, is_in_stock=True)
+            | Q(stock_quantity__isnull=False, _available_stock__gt=0)
+        )
     )
 
 

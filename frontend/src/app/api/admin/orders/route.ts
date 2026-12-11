@@ -32,6 +32,7 @@ const orderQuerySchema = z.object({
     "failed",
     "refunded",
   ]).optional(),
+  overdue: z.enum(["all", "warning", "escalated"]).optional(),
 });
 
 export async function POST(request: Request) {

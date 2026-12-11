@@ -100,6 +100,9 @@ MEDIA_ROOT = BASE_DIR / "media"
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 # Secure by default: every endpoint requires a valid token unless it opts out.
+# Bound request bodies, including JSON API requests.
+DATA_UPLOAD_MAX_MEMORY_SIZE = 1024 * 1024
+
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [
         "rest_framework_simplejwt.authentication.JWTAuthentication",
@@ -134,3 +137,38 @@ SIMPLE_JWT = {
 }
 
 CORS_ALLOWED_ORIGINS = env.list("CORS_ALLOWED_ORIGINS", default=[])
+
+
+# M-Pesa Daraja configuration
+MPESA_ENVIRONMENT = env(
+    "MPESA_ENVIRONMENT",
+    default="sandbox",
+)
+MPESA_CONSUMER_KEY = env(
+    "MPESA_CONSUMER_KEY",
+    default="",
+)
+MPESA_CONSUMER_SECRET = env(
+    "MPESA_CONSUMER_SECRET",
+    default="",
+)
+MPESA_PASSKEY = env(
+    "MPESA_PASSKEY",
+    default="",
+)
+MPESA_SHORTCODE = env(
+    "MPESA_SHORTCODE",
+    default="174379",
+)
+MPESA_TRANSACTION_TYPE = env(
+    "MPESA_TRANSACTION_TYPE",
+    default="CustomerPayBillOnline",
+)
+MPESA_CALLBACK_URL = env(
+    "MPESA_CALLBACK_URL",
+    default="",
+)
+MPESA_REQUEST_TIMEOUT = env.int(
+    "MPESA_REQUEST_TIMEOUT",
+    default=30,
+)

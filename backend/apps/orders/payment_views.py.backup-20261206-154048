@@ -1,0 +1,867 @@
+import hashlib
+import hmac
+import logging
+from decimal import Decimal, InvalidOperation
+
+from rest_framework.permissions import AllowAny
+
+from django.db import transaction
+from django.shortcuts import get_object_or_404
+
+from rest_framework import serializers, status
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from apps.orders.models import Order, Payment
+from apps.orders.mpesa import (
+    MpesaAPIError,
+    MpesaConfigurationError,
+    MpesaRequestError,
+    initiate_stk_push,
+    query_stk_push,
+    normalize_phone_number,
+    validate_configuration,
+)
+
+
+class MpesaPaymentInitiationSerializer(serializers.Serializer):
+    phone_number = serializers.CharField(
+        max_length=30,
+        trim_whitespace=True,
+    )
+
+    def validate_phone_number(self, value):
+        try:
+            return normalize_phone_number(value)
+        except ValueError as exc:
+            raise serializers.ValidationError(str(exc)) from exc
+
+
+def can_access_order(request, order):
+    """Check customer ownership or the secure guest payment token."""
+    user = request.user
+
+    if (
+        user
+        and user.is_authenticated
+        and user.is_active
+        and not user.is_staff
+        and not user.is_superuser
+        and order.customer_id == user.id
+    ):
+        return True
+
+    supplied_token = request.headers.get(
+        "X-Order-Payment-Token",
+        "",
+    )
+
+    if not supplied_token or not order.payment_access_token_hash:
+        return False
+
+    supplied_hash = hashlib.sha256(
+        supplied_token.encode("utf-8")
+    ).hexdigest()
+
+    return hmac.compare_digest(
+        supplied_hash,
+        order.payment_access_token_hash,
+    )
+
+
+def mark_payment_attempt_failed(payment_id, order_id, reason):
+    """Mark a definitively rejected payment attempt as failed."""
+    with transaction.atomic():
+        failed_payment = Payment.objects.select_for_update().get(
+            pk=payment_id
+        )
+        failed_payment.status = Payment.Status.FAILED
+        failed_payment.result_description = str(reason)
+        failed_payment.save(
+            update_fields=[
+                "status",
+                "result_description",
+                "updated_at",
+            ]
+        )
+
+        failed_order = Order.objects.select_for_update().get(pk=order_id)
+
+        if (
+            failed_order.payment_status != Order.PaymentStatus.PAID
+            and not failed_order.payments.filter(
+                status=Payment.Status.PENDING
+            ).exists()
+        ):
+            failed_order.payment_status = Order.PaymentStatus.FAILED
+            failed_order.save(
+                update_fields=["payment_status", "updated_at"]
+            )
+
+
+class CustomerMpesaPaymentInitiationView(APIView):
+    """
+    Initiate an M-Pesa STK Push for an eligible customer order.
+
+    Customers authenticate through account ownership or the guest
+    payment-access token supplied by the server-side storefront proxy.
+    """
+
+    permission_classes = []
+
+    def _can_access_order(self, request, order):
+        return can_access_order(request, order)
+
+    def post(self, request, reference):
+        order = get_object_or_404(Order, reference=reference)
+
+        # Return 404 rather than revealing whether another customer's
+        # order reference exists.
+        if not self._can_access_order(request, order):
+            return Response(
+                {"detail": "Order not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        serializer = MpesaPaymentInitiationSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        phone_number = serializer.validated_data["phone_number"]
+
+        if order.payment_method != Order.PaymentMethod.MPESA:
+            return Response(
+                {"detail": "This order is not configured for M-Pesa payment."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if order.status != Order.Status.PENDING_CONFIRMATION:
+            return Response(
+                {
+                    "detail": (
+                        "This order is no longer awaiting customer payment."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if not order.delivery_fee_confirmed:
+            return Response(
+                {
+                    "detail": (
+                        "The delivery fee must be confirmed before "
+                        "you can make payment."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if order.payment_status == Order.PaymentStatus.PAID:
+            return Response(
+                {"detail": "This order has already been paid."},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        if order.payment_status not in {
+            Order.PaymentStatus.UNPAID,
+            Order.PaymentStatus.FAILED,
+            Order.PaymentStatus.PENDING,
+        }:
+            return Response(
+                {"detail": "This order cannot currently accept payment."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Daraja STK Push accepts whole KES amounts only.
+        if (
+            order.total_amount <= 0
+            or order.total_amount != order.total_amount.to_integral_value()
+        ):
+            return Response(
+                {
+                    "detail": (
+                        "The order total must be a positive whole-KES "
+                        "amount before M-Pesa payment can be initiated."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            validate_configuration()
+        except MpesaConfigurationError:
+            return Response(
+                {
+                    "detail": (
+                        "M-Pesa payment is temporarily unavailable. "
+                        "Please contact the seller."
+                    )
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        # Reserve a pending attempt before contacting Safaricom. The database
+        # transaction is deliberately short; no external request is made
+        # while holding the order lock.
+        with transaction.atomic():
+            locked_order = (
+                Order.objects.select_for_update()
+                .get(pk=order.pk)
+            )
+
+            if locked_order.payment_status == Order.PaymentStatus.PAID:
+                return Response(
+                    {"detail": "This order has already been paid."},
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            if locked_order.payment_method != Order.PaymentMethod.MPESA:
+                return Response(
+                    {"detail": "This order is no longer configured for M-Pesa."},
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            if locked_order.status != Order.Status.PENDING_CONFIRMATION:
+                return Response(
+                    {
+                        "detail": (
+                            "This order is no longer awaiting customer payment."
+                        )
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            if not locked_order.delivery_fee_confirmed:
+                return Response(
+                    {"detail": "The delivery fee is not confirmed."},
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            if locked_order.payment_status not in {
+                Order.PaymentStatus.UNPAID,
+                Order.PaymentStatus.FAILED,
+                Order.PaymentStatus.PENDING,
+            }:
+                return Response(
+                    {"detail": "This order cannot currently accept payment."},
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            if locked_order.payments.filter(
+                status=Payment.Status.PENDING
+            ).exists():
+                return Response(
+                    {
+                        "detail": (
+                            "A payment attempt is already pending. "
+                            "Check its status before trying again."
+                        )
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            if locked_order.payment_status == Order.PaymentStatus.PENDING:
+                return Response(
+                    {
+                        "detail": (
+                            "The payment status is still pending "
+                            "reconciliation. Please contact the seller."
+                        )
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            if (
+                locked_order.total_amount <= 0
+                or locked_order.total_amount
+                != locked_order.total_amount.to_integral_value()
+            ):
+                return Response(
+                    {
+                        "detail": (
+                            "The order total must be a positive whole-KES "
+                            "amount before M-Pesa payment can be initiated."
+                        )
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            payment = Payment.objects.create(
+                order=locked_order,
+                amount=locked_order.total_amount,
+                phone_number=phone_number,
+                status=Payment.Status.PENDING,
+            )
+
+            locked_order.payment_status = Order.PaymentStatus.PENDING
+            locked_order.save(update_fields=["payment_status", "updated_at"])
+
+            amount = locked_order.total_amount
+            account_reference = "AGV" + locked_order.reference[-9:]
+
+        try:
+            result = initiate_stk_push(
+                phone_number=phone_number,
+                amount=amount,
+                account_reference=account_reference,
+                description=f"Order {reference}",
+            )
+
+        except MpesaRequestError:
+            # Safaricom may have received the request. Keep the attempt
+            # pending to prevent duplicate STK prompts until reconciliation.
+            return Response(
+                {
+                    "detail": (
+                        "The payment request was submitted but its outcome "
+                        "is not yet known. Please check the payment status "
+                        "before trying again."
+                    ),
+                    "payment_status": Order.PaymentStatus.PENDING,
+                    "payment_attempt_id": payment.id,
+                },
+                status=status.HTTP_202_ACCEPTED,
+            )
+
+        except MpesaAPIError as exc:
+            # Safaricom explicitly rejected the request.
+            mark_payment_attempt_failed(payment.id, order.id, exc)
+
+            return Response(
+                {
+                    "detail": (
+                        "Safaricom did not accept the payment request. "
+                        "You may try again."
+                    )
+                },
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        except MpesaConfigurationError as exc:
+            # Configuration errors are definitive: no STK request was sent.
+            mark_payment_attempt_failed(payment.id, order.id, exc)
+
+            return Response(
+                {
+                    "detail": (
+                        "M-Pesa payment is temporarily unavailable. "
+                        "Please contact the seller."
+                    )
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        payment.merchant_request_id = result["merchant_request_id"]
+        payment.checkout_request_id = result["checkout_request_id"]
+        payment.save(
+            update_fields=[
+                "merchant_request_id",
+                "checkout_request_id",
+                "updated_at",
+            ]
+        )
+
+        return Response(
+            {
+                "detail": (
+                    "The payment request has been accepted. "
+                    "Check your phone and enter your M-Pesa PIN."
+                ),
+                "payment_status": Order.PaymentStatus.PENDING,
+                "payment_attempt_id": payment.id,
+                "customer_message": result["customer_message"],
+            },
+            status=status.HTTP_202_ACCEPTED,
+        )
+
+logger = logging.getLogger(__name__)
+
+
+def mpesa_callback_acknowledgement():
+    """Return the acknowledgement expected by Safaricom."""
+    return Response(
+        {
+            "ResultCode": 0,
+            "ResultDesc": "Accepted",
+        },
+        status=status.HTTP_200_OK,
+    )
+
+
+def get_callback_metadata(callback):
+    """Convert Safaricom callback metadata into a name/value dictionary."""
+    metadata = callback.get("CallbackMetadata")
+
+    if not isinstance(metadata, dict):
+        return {}
+
+    items = metadata.get("Item")
+
+    if not isinstance(items, list):
+        return {}
+
+    return {
+        item.get("Name"): item.get("Value")
+        for item in items
+        if isinstance(item, dict) and item.get("Name")
+    }
+
+def reconcile_payment_attempt(payment_id):
+    """
+    Verify a pending payment against Safaricom and its saved callback data.
+
+    Never mark a payment successful using callback data alone.
+    Never initiate a new STK Push during reconciliation.
+    """
+    payment = Payment.objects.select_related("order").get(pk=payment_id)
+
+    if (
+        payment.status != Payment.Status.PENDING
+        or not payment.checkout_request_id
+    ):
+        return
+
+    try:
+        query_result = query_stk_push(payment.checkout_request_id)
+    except (MpesaAPIError, MpesaConfigurationError, MpesaRequestError):
+        logger.warning(
+            "Could not reconcile M-Pesa payment %s yet.",
+            payment.pk,
+            exc_info=True,
+        )
+        return
+
+    if (
+        query_result.get("checkout_request_id")
+        != payment.checkout_request_id
+    ):
+        logger.error(
+            "STK Query returned a different CheckoutRequestID for payment %s.",
+            payment.pk,
+        )
+        return
+
+    if (
+        query_result.get("merchant_request_id")
+        != payment.merchant_request_id
+    ):
+        logger.error(
+            "STK Query merchant identifier did not match payment %s.",
+            payment.pk,
+        )
+        return
+
+    query_result_code = str(query_result.get("result_code", "")).strip()
+
+    # A successful query is insufficient without matching callback evidence.
+    if query_result_code == "0":
+        if (
+            payment.callback_result_code != "0"
+            or payment.callback_amount != payment.amount
+            or payment.callback_phone_number != payment.phone_number
+            or not payment.callback_receipt_number
+        ):
+            logger.warning(
+                "M-Pesa payment %s is missing matching callback evidence.",
+                payment.pk,
+            )
+            return
+
+        with transaction.atomic():
+            locked_payment = Payment.objects.select_for_update().get(
+                pk=payment.pk
+            )
+            locked_order = Order.objects.select_for_update().get(
+                pk=locked_payment.order_id
+            )
+
+            if locked_payment.status == Payment.Status.SUCCESSFUL:
+                return
+
+            if locked_order.payment_status == Order.PaymentStatus.PAID:
+                logger.error(
+                    "Payment %s was verified, but its order is already paid.",
+                    locked_payment.pk,
+                )
+                return
+
+            locked_payment.status = Payment.Status.SUCCESSFUL
+            locked_payment.result_code = "0"
+            locked_payment.result_description = (
+                query_result.get("result_description")
+                or locked_payment.callback_result_description
+            )
+            locked_payment.mpesa_receipt_number = (
+                locked_payment.callback_receipt_number
+            )
+            locked_payment.save(
+                update_fields=[
+                    "status",
+                    "result_code",
+                    "result_description",
+                    "mpesa_receipt_number",
+                    "updated_at",
+                ]
+            )
+
+            locked_order.payment_status = Order.PaymentStatus.PAID
+            locked_order.save(
+                update_fields=["payment_status", "updated_at"]
+            )
+
+        return
+
+    # Only mark an attempt failed when the callback and query agree.
+    if (
+        not query_result_code
+        or not payment.callback_result_code
+        or payment.callback_result_code == "0"
+        or payment.callback_result_code != query_result_code
+    ):
+        logger.warning(
+            "Callback and STK Query results do not confirm failure "
+            "for payment %s.",
+            payment.pk,
+        )
+        return
+
+    with transaction.atomic():
+        locked_payment = Payment.objects.select_for_update().get(
+            pk=payment.pk
+        )
+        locked_order = Order.objects.select_for_update().get(
+            pk=locked_payment.order_id
+        )
+
+        if locked_payment.status == Payment.Status.SUCCESSFUL:
+            return
+
+        locked_payment.status = Payment.Status.FAILED
+        locked_payment.result_code = query_result_code
+        locked_payment.result_description = (
+            query_result.get("result_description")
+            or locked_payment.callback_result_description
+        )
+        locked_payment.save(
+            update_fields=[
+                "status",
+                "result_code",
+                "result_description",
+                "updated_at",
+            ]
+        )
+
+        if (
+            locked_order.payment_status != Order.PaymentStatus.PAID
+            and not locked_order.payments.filter(
+                status=Payment.Status.PENDING
+            ).exists()
+            and not locked_order.payments.filter(
+                status=Payment.Status.SUCCESSFUL
+            ).exists()
+        ):
+            locked_order.payment_status = Order.PaymentStatus.FAILED
+            locked_order.save(
+                update_fields=["payment_status", "updated_at"]
+            )
+
+
+class CustomerMpesaPaymentReconciliationView(APIView):
+    """
+    Reconcile an existing pending M-Pesa payment attempt.
+
+    This endpoint never initiates a new STK Push.
+    """
+
+    permission_classes = []
+
+    def post(self, request, reference):
+        order = get_object_or_404(Order, reference=reference)
+
+        if not can_access_order(request, order):
+            return Response(
+                {"detail": "Order not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        if order.payment_method != Order.PaymentMethod.MPESA:
+            return Response(
+                {"detail": "This order is not configured for M-Pesa."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if order.payment_status == Order.PaymentStatus.PAID:
+            return Response(
+                {
+                    "detail": "This order has already been paid.",
+                    "payment_status": order.payment_status,
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        payment = (
+            Payment.objects.filter(
+                order=order,
+                status=Payment.Status.PENDING,
+            )
+            .exclude(checkout_request_id__isnull=True)
+            .exclude(checkout_request_id="")
+            .order_by("-created_at", "-id")
+            .first()
+        )
+
+        if payment is None:
+            return Response(
+                {
+                    "detail": (
+                        "There is no pending M-Pesa payment attempt "
+                        "available for reconciliation. Please contact "
+                        "the seller if you have already made payment."
+                    ),
+                    "payment_status": order.payment_status,
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        # Query the existing Safaricom checkout request only.
+        reconcile_payment_attempt(payment.pk)
+
+        payment.refresh_from_db()
+        order.refresh_from_db()
+
+        if payment.status == Payment.Status.SUCCESSFUL:
+            detail = "Your M-Pesa payment has been verified successfully."
+        elif payment.status == Payment.Status.FAILED:
+            detail = "The M-Pesa payment attempt was unsuccessful."
+        else:
+            detail = (
+                "Your payment is still being verified. "
+                "Please check again shortly."
+            )
+
+        return Response(
+            {
+                "detail": detail,
+                "payment_status": order.payment_status,
+                "payment_attempt_status": payment.status,
+            },
+            status=status.HTTP_200_OK
+            if payment.status != Payment.Status.PENDING
+            else status.HTTP_202_ACCEPTED,
+        )
+    
+class MpesaCallbackView(APIView):
+    """
+    Receive and persist an STK callback before independently verifying it.
+
+    The callback alone is never sufficient to mark an order as paid.
+    """
+
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        body = request.data
+
+        if not isinstance(body, dict):
+            return Response(
+                {"detail": "Invalid callback payload."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        callback_container = body.get("Body")
+
+        if not isinstance(callback_container, dict):
+            return Response(
+                {"detail": "Invalid callback payload."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        callback = callback_container.get("stkCallback")
+
+        if not isinstance(callback, dict):
+            return Response(
+                {"detail": "Invalid STK callback."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        checkout_request_id = callback.get("CheckoutRequestID")
+        merchant_request_id = callback.get("MerchantRequestID")
+        callback_result_code = callback.get("ResultCode")
+
+        if (
+            not isinstance(checkout_request_id, str)
+            or not checkout_request_id.strip()
+            or len(checkout_request_id) > 100
+            or callback_result_code is None
+        ):
+            return Response(
+                {"detail": "Missing callback transaction identifiers."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        checkout_request_id = checkout_request_id.strip()
+        callback_result_code = str(callback_result_code)
+
+        if len(callback_result_code) > 20:
+            return Response(
+                {"detail": "Invalid callback result code."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        payment = Payment.objects.filter(
+            checkout_request_id=checkout_request_id
+        ).first()
+
+        if payment is None:
+            logger.warning(
+                "Received an M-Pesa callback for an unknown CheckoutRequestID."
+            )
+            return mpesa_callback_acknowledgement()
+
+        if (
+            not merchant_request_id
+            or str(merchant_request_id) != payment.merchant_request_id
+        ):
+            logger.warning(
+                "M-Pesa callback merchant identifier did not match payment %s.",
+                payment.pk,
+            )
+            return mpesa_callback_acknowledgement()
+
+        if payment.status == Payment.Status.SUCCESSFUL:
+            return mpesa_callback_acknowledgement()
+
+        # Extract callback evidence. Invalid or missing fields remain empty;
+        # reconciliation will not approve a payment without matching evidence.
+        metadata = get_callback_metadata(callback)
+
+        callback_amount = None
+        callback_phone_number = ""
+        callback_receipt_number = ""
+
+        if callback_result_code == "0":
+            try:
+                parsed_amount = Decimal(str(metadata["Amount"]))
+                if parsed_amount.is_finite():
+                    callback_amount = parsed_amount
+            except (KeyError, TypeError, ValueError, InvalidOperation):
+                pass
+
+            try:
+                callback_phone_number = normalize_phone_number(
+                    str(metadata["PhoneNumber"])
+                )
+            except (KeyError, TypeError, ValueError):
+                pass
+
+            receipt_value = metadata.get("MpesaReceiptNumber")
+
+            if isinstance(receipt_value, str):
+                receipt_value = receipt_value.strip()
+                if receipt_value and len(receipt_value) <= 30:
+                    callback_receipt_number = receipt_value
+
+        callback_result_description = str(
+            callback.get("ResultDesc", "")
+        )
+
+        # Persist callback evidence BEFORE making the external STK Query call.
+        with transaction.atomic():
+            locked_payment = Payment.objects.select_for_update().get(
+                pk=payment.pk
+            )
+
+            if locked_payment.status == Payment.Status.SUCCESSFUL:
+                return mpesa_callback_acknowledgement()
+
+            # Do not allow a later callback to overwrite conflicting evidence.
+            if (
+                locked_payment.callback_result_code
+                and locked_payment.callback_result_code
+                != callback_result_code
+            ):
+                logger.error(
+                    "Conflicting callback result received for payment %s.",
+                    locked_payment.pk,
+                )
+                return mpesa_callback_acknowledgement()
+
+            if (
+                locked_payment.callback_amount is not None
+                and callback_amount is not None
+                and locked_payment.callback_amount != callback_amount
+            ):
+                logger.error(
+                    "Conflicting callback amount received for payment %s.",
+                    locked_payment.pk,
+                )
+                return mpesa_callback_acknowledgement()
+
+            if (
+                locked_payment.callback_phone_number
+                and callback_phone_number
+                and locked_payment.callback_phone_number
+                != callback_phone_number
+            ):
+                logger.error(
+                    "Conflicting callback phone received for payment %s.",
+                    locked_payment.pk,
+                )
+                return mpesa_callback_acknowledgement()
+
+            if (
+                locked_payment.callback_receipt_number
+                and callback_receipt_number
+                and locked_payment.callback_receipt_number
+                != callback_receipt_number
+            ):
+                logger.error(
+                    "Conflicting callback receipt received for payment %s.",
+                    locked_payment.pk,
+                )
+                return mpesa_callback_acknowledgement()
+
+            locked_payment.callback_result_code = callback_result_code
+
+            if callback_result_description:
+                locked_payment.callback_result_description = (
+                    callback_result_description
+                )
+
+            if (
+                locked_payment.callback_amount is None
+                and callback_amount is not None
+            ):
+                locked_payment.callback_amount = callback_amount
+
+            if (
+                not locked_payment.callback_phone_number
+                and callback_phone_number
+            ):
+                locked_payment.callback_phone_number = (
+                    callback_phone_number
+                )
+
+            if (
+                not locked_payment.callback_receipt_number
+                and callback_receipt_number
+            ):
+                locked_payment.callback_receipt_number = (
+                    callback_receipt_number
+                )
+
+            locked_payment.save(
+                update_fields=[
+                    "callback_result_code",
+                    "callback_result_description",
+                    "callback_amount",
+                    "callback_phone_number",
+                    "callback_receipt_number",
+                    "updated_at",
+                ]
+            )
+
+        # This never initiates another STK Push. It only queries the
+        # existing CheckoutRequestID and reconciles the saved callback.
+        reconcile_payment_attempt(payment.pk)
+
+        return mpesa_callback_acknowledgement()

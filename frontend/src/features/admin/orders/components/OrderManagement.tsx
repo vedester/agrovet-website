@@ -1,3 +1,4 @@
+// frontend/src/features/admin/orders/components/OrderManagement.tsx
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -271,6 +272,19 @@ function OrderRow({
           <span className="mt-1 block text-xs text-slate-500">
             {formatDate(order.created_at)}
           </span>
+          {order.review_age_level !== "normal" && (
+            <span
+              className={`mt-2 inline-flex rounded-full px-2 py-1 text-[10px] font-bold ${
+                order.review_age_level === "escalated"
+                  ? "bg-red-100 text-red-700"
+                  : "bg-amber-100 text-amber-800"
+              }`}
+            >
+              {order.review_age_level === "escalated"
+                ? "Review overdue · 48h+"
+                : "Review overdue · 24h+"}
+            </span>
+          )}
         </button>
       </td>
 
@@ -341,6 +355,11 @@ function OrderDetailPanel({
   onClose,
   onTransition,
   transitionLoading,
+  onPaymentAction,
+  onRefreshOrder,
+  paymentActionLoading,
+  paymentActionNeedsRefresh,
+  paymentActionMessage,
 }: {
   order: AdminOrderDetail | null;
   loading: boolean;
@@ -348,6 +367,11 @@ function OrderDetailPanel({
   onClose: () => void;
   onTransition: (status: AdminOrderStatus, note: string, manualStockVerified: boolean, deliveryFee?: string) => void;
   transitionLoading: boolean;
+  onPaymentAction: (action: "request" | "reconcile") => void;
+  onRefreshOrder: () => void;
+  paymentActionLoading: boolean;
+  paymentActionNeedsRefresh: boolean;
+  paymentActionMessage: string;
 }) {
   const [note, setNote] = useState("");
   const [manualStockVerified, setManualStockVerified] = useState(false);
@@ -355,8 +379,19 @@ function OrderDetailPanel({
   const [actionError, setActionError] = useState("");
   const [selectedTransitionValue, setSelectedTransitionValue] = useState("");
 
+  const requiresDeliveryPayment =
+    order?.payment_method === "mpesa" &&
+    order.payment_timing === "on_delivery";
+
   const availableTransitions = order
-    ? TRANSITIONS[order.status] ?? []
+    ? (TRANSITIONS[order.status] ?? []).filter(
+        (transition) =>
+          !(
+            transition.value === "completed" &&
+            requiresDeliveryPayment &&
+            order.payment_status !== "paid"
+          ),
+      )
     : [];
 
   const selectedTransition =
@@ -383,7 +418,10 @@ function OrderDetailPanel({
 
     let confirmedDeliveryFee: string | undefined;
 
-    if (selectedTransition.value === "confirmed") {
+    if (
+      selectedTransition.value === "confirmed" &&
+      !order.delivery_fee_confirmed
+    ) {
       const normalizedFee = deliveryFee.trim();
 
       if (
@@ -510,11 +548,31 @@ function OrderDetailPanel({
                   <DetailRow label="Customer" value={order.customer_name} />
                   <DetailRow label="Phone" value={order.customer_phone} />
                   <DetailRow label="Email" value={order.customer_email} />
-                  <DetailRow label="Delivery address" value={order.delivery_address} />
                   <DetailRow
-                    label="Instructions"
-                    value={order.delivery_instructions}
+                    label="Fulfilment"
+                    value={
+                      order.fulfilment_method === "collection"
+                        ? "Customer collection"
+                        : "Delivery"
+                    }
                   />
+                  {order.fulfilment_method === "delivery" ? (
+                    <>
+                      <DetailRow
+                        label="Delivery address"
+                        value={order.delivery_address}
+                      />
+                      <DetailRow
+                        label="Instructions"
+                        value={order.delivery_instructions}
+                      />
+                    </>
+                  ) : (
+                    <p className="py-3 text-xs leading-5 text-slate-500">
+                      This order is for customer collection. No delivery
+                      address or delivery instructions are required.
+                    </p>
+                  )}
                 </dl>
               </section>
 
@@ -588,7 +646,7 @@ function OrderDetailPanel({
                 <h3 className="text-sm font-bold text-slate-900">
                   Payment information
                 </h3>
-                <div className="mt-3 rounded-xl border border-slate-200 px-4 py-3">
+                <div className="mt-3 space-y-3 rounded-xl border border-slate-200 px-4 py-3">
                   <div className="flex items-center justify-between gap-3">
                     <div>
                       <p className="text-xs text-slate-500">Payment method</p>
@@ -603,8 +661,205 @@ function OrderDetailPanel({
                       </div>
                     </div>
                   </div>
-                  <p className="mt-3 text-[11px] leading-5 text-slate-500">
-                    Payment status is displayed separately and is not changed by fulfilment actions.
+
+                  <div className="grid gap-2 border-t border-slate-100 pt-3 sm:grid-cols-2">
+                    <div>
+                      <p className="text-[11px] text-slate-500">Payment timing</p>
+                      <p className="mt-1 text-xs font-semibold text-slate-800">
+                        {order.payment_timing_label}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[11px] text-slate-500">Fulfilment</p>
+                      <p className="mt-1 text-xs font-semibold text-slate-800">
+                        {order.fulfilment_method === "collection"
+                          ? "Customer collection"
+                          : "Delivery"}
+                      </p>
+                    </div>
+                  </div>
+
+                  {order.latest_payment && (
+                    <div className="space-y-2 border-t border-slate-100 pt-3">
+                      <p className="text-xs font-semibold text-slate-800">
+                        Latest M-Pesa attempt
+                      </p>
+                      <div className="grid gap-2 sm:grid-cols-2">
+                        <div>
+                          <p className="text-[11px] text-slate-500">Attempt status</p>
+                          <p className="mt-1 text-xs font-semibold text-slate-800">
+                            {order.latest_payment.status_label}
+                          </p>
+                        </div>
+                        <div>
+                          <p className="text-[11px] text-slate-500">Amount</p>
+                          <p className="mt-1 text-xs font-semibold text-slate-800">
+                            {formatMoney(order.latest_payment.amount)}
+                          </p>
+                        </div>
+                        <div>
+                          <p className="text-[11px] text-slate-500">Phone number</p>
+                          <p className="mt-1 text-xs font-semibold text-slate-800">
+                            {order.latest_payment.phone_number}
+                          </p>
+                        </div>
+                        <div>
+                          <p className="text-[11px] text-slate-500">Attempt date</p>
+                          <p className="mt-1 text-xs font-semibold text-slate-800">
+                            {formatDate(order.latest_payment.created_at)}
+                          </p>
+                        </div>
+                      </div>
+                      {order.latest_payment.mpesa_receipt_number && (
+                        <div>
+                          <p className="text-[11px] text-slate-500">
+                            M-Pesa receipt
+                          </p>
+                          <p className="mt-1 text-xs font-bold tracking-wide text-emerald-800">
+                            {order.latest_payment.mpesa_receipt_number}
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {order.payment_method === "mpesa" &&
+                    order.payment_timing === "on_delivery" &&
+                    order.status === "delivered" &&
+                    order.payment_status !== "paid" && (
+                      <div className="space-y-3 border-t border-slate-100 pt-3">
+                        <div>
+                          <p className="text-xs font-semibold text-slate-800">
+                            M-Pesa collection
+                          </p>
+                          <p className="mt-1 text-[11px] leading-5 text-slate-500">
+                            Request payment using the customer&apos;s saved phone
+                            number. A payment is confirmed only after verified
+                            callback or reconciliation evidence.
+                          </p>
+                        </div>
+
+                        {order.payment_status === "pending" &&
+                          order.latest_payment?.status === "pending" &&
+                          order.latest_payment.can_reconcile && (
+                            <button
+                              type="button"
+                              onClick={() => onPaymentAction("reconcile")}
+                              disabled={
+                                paymentActionLoading ||
+                                paymentActionNeedsRefresh ||
+                                transitionLoading
+                              }
+                              className="inline-flex w-full items-center justify-center rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm font-semibold text-blue-800 transition hover:bg-blue-100 disabled:cursor-not-allowed disabled:opacity-50"
+                            >
+                              {paymentActionLoading
+                                ? "Checking payment..."
+                                : "Reconcile pending payment"}
+                            </button>
+                          )}
+
+                        {order.payment_status === "pending" &&
+                          !(
+                            order.latest_payment?.status === "pending" &&
+                            order.latest_payment.can_reconcile
+                          ) && (
+                            <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs leading-5 text-amber-900">
+                              The payment outcome is still unresolved and
+                              cannot currently be reconciled. Do not send
+                              another STK prompt. Refresh the order or check
+                              the M-Pesa transaction before retrying.
+                            </p>
+                          )}
+
+                        {((order.payment_status === "unpaid" &&
+                          order.latest_payment === null) ||
+                          (order.payment_status === "failed" &&
+                            order.latest_payment?.status === "failed")) && (
+                          <button
+                            type="button"
+                            onClick={() => onPaymentAction("request")}
+                            disabled={
+                              paymentActionLoading ||
+                              paymentActionNeedsRefresh ||
+                              transitionLoading
+                            }
+                            className="inline-flex w-full items-center justify-center rounded-xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            {paymentActionLoading
+                              ? "Requesting M-Pesa payment..."
+                              : "Request M-Pesa payment"}
+                          </button>
+                        )}
+
+                        {order.payment_status === "unpaid" &&
+                          order.latest_payment !== null && (
+                            <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs leading-5 text-amber-900">
+                              This order is marked unpaid but already has a
+                              payment attempt. Do not issue another STK prompt
+                              until the existing attempt has been investigated.
+                            </p>
+                          )}
+
+                        {order.payment_status === "failed" &&
+                          order.latest_payment?.status !== "failed" && (
+                            <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs leading-5 text-amber-900">
+                              The order is marked failed, but its latest
+                              payment attempt is not confirmed failed. Do not
+                              issue another prompt until the payment state is
+                              investigated.
+                            </p>
+                          )}
+
+                        {order.payment_status === "pending" &&
+                          order.latest_payment?.status === "successful" && (
+                            <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs leading-5 text-amber-900">
+                              The latest attempt is successful but the order
+                              is not marked paid. Refresh and verify the
+                              payment state before taking further action.
+                            </p>
+                          )}
+
+                        {paymentActionNeedsRefresh && (
+                          <div className="rounded-lg border border-amber-200 bg-amber-50 p-3">
+                            <p className="text-xs leading-5 text-amber-900">
+                              The payment action&apos;s outcome has not yet been
+                              confirmed by a fresh order read. Another payment
+                              request is blocked until the order is refreshed.
+                            </p>
+                            <button
+                              type="button"
+                              onClick={onRefreshOrder}
+                              disabled={paymentActionLoading}
+                              className="mt-2 text-xs font-bold text-amber-900 underline underline-offset-2 disabled:opacity-50"
+                            >
+                              Refresh order details
+                            </button>
+                          </div>
+                        )}
+
+                        {paymentActionMessage && (
+                          <p
+                            role="status"
+                            className="text-xs leading-5 text-slate-600"
+                          >
+                            {paymentActionMessage}
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                  {requiresDeliveryPayment &&
+                    order.status === "delivered" &&
+                    order.payment_status !== "paid" && (
+                      <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs leading-5 text-amber-900">
+                        This order cannot be completed until its M-Pesa
+                        payment has been verified as paid.
+                      </p>
+                    )}
+
+                  <p className="text-[11px] leading-5 text-slate-500">
+                    Fulfilment actions do not independently change payment
+                    status. Only verified payment evidence can confirm payment.
                   </p>
                 </div>
               </section>
@@ -717,66 +972,97 @@ function OrderDetailPanel({
 
                     {selectedTransition?.value === "confirmed" && (
                       <section className="space-y-3 rounded-xl border border-emerald-200 bg-white p-3">
-                        <div>
-                          <label
-                            htmlFor="order-delivery-fee"
-                            className="block text-xs font-semibold text-slate-800"
-                          >
-                            Delivery fee (KSh)
-                          </label>
-                          <p className="mt-1 text-[11px] leading-5 text-slate-500">
-                            Enter the delivery charge agreed for this customer&apos;s location.
-                          </p>
-                        </div>
+                        {order?.delivery_fee_confirmed ? (
+                          <>
+                            <div>
+                              <p className="text-xs font-semibold text-slate-800">
+                                Checkout charges confirmed
+                              </p>
+                              <p className="mt-1 text-[11px] leading-5 text-slate-500">
+                                The delivery fee was calculated and confirmed at checkout.
+                                It cannot be changed during order confirmation.
+                              </p>
+                            </div>
 
-                        <input
-                          id="order-delivery-fee"
-                          type="number"
-                          inputMode="decimal"
-                          min="0"
-                          step="0.01"
-                          required
-                          value={deliveryFee}
-                          onChange={(event) => {
-                            setDeliveryFee(event.target.value);
-                            setActionError("");
-                          }}
-                          placeholder="e.g. 250.00"
-                          className="w-full rounded-xl border border-slate-200 bg-white px-3 py-3 text-sm font-semibold text-slate-900 outline-none transition focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/10"
-                        />
+                            <div className="space-y-2 rounded-lg bg-emerald-50/70 p-3">
+                              <div className="flex justify-between text-xs text-slate-600">
+                                <span>Products subtotal</span>
+                                <span>{formatMoney(order?.subtotal ?? "0")}</span>
+                              </div>
+                              <div className="flex justify-between text-xs text-slate-600">
+                                <span>Confirmed delivery fee</span>
+                                <span>{formatMoney(order?.delivery_fee ?? "0")}</span>
+                              </div>
+                              <div className="flex justify-between border-t border-emerald-200 pt-2 text-sm font-bold text-emerald-900">
+                                <span>Customer total</span>
+                                <span>{formatMoney(order?.total_amount ?? "0")}</span>
+                              </div>
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            <div>
+                              <label
+                                htmlFor="order-delivery-fee"
+                                className="block text-xs font-semibold text-slate-800"
+                              >
+                                Delivery fee (KSh)
+                              </label>
+                              <p className="mt-1 text-[11px] leading-5 text-slate-500">
+                                Enter the delivery charge agreed for this customer&apos;s location.
+                              </p>
+                            </div>
 
-                        <div className="space-y-2 rounded-lg bg-emerald-50/70 p-3">
-                          <div className="flex justify-between text-xs text-slate-600">
-                            <span>Products subtotal</span>
-                            <span>{formatMoney(order?.subtotal ?? "0")}</span>
-                          </div>
-                          <div className="flex justify-between text-xs text-slate-600">
-                            <span>Delivery fee</span>
-                            <span>
-                              {deliveryFee.trim() !== "" &&
-                              Number.isFinite(Number(deliveryFee)) &&
-                              Number(deliveryFee) >= 0
-                                ? formatMoney(Number(deliveryFee).toFixed(2))
-                                : "Enter a valid fee"}
-                            </span>
-                          </div>
-                          <div className="flex justify-between border-t border-emerald-200 pt-2 text-sm font-bold text-emerald-900">
-                            <span>Customer total</span>
-                            <span>
-                              {deliveryFee.trim() !== "" &&
-                              Number.isFinite(Number(deliveryFee)) &&
-                              Number(deliveryFee) >= 0 &&
-                              order
-                                ? formatMoney(
-                                    (
-                                      Number(order.subtotal) +
-                                      Number(deliveryFee)
-                                    ).toFixed(2),
-                                  )
-                                : "—"}
-                            </span>
-                          </div>
-                        </div>
+                            <input
+                              id="order-delivery-fee"
+                              type="number"
+                              inputMode="decimal"
+                              min="0"
+                              step="0.01"
+                              required
+                              value={deliveryFee}
+                              onChange={(event) => {
+                                setDeliveryFee(event.target.value);
+                                setActionError("");
+                              }}
+                              placeholder="e.g. 250.00"
+                              className="w-full rounded-xl border border-slate-200 bg-white px-3 py-3 text-sm font-semibold text-slate-900 outline-none transition focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/10"
+                            />
+
+                            <div className="space-y-2 rounded-lg bg-emerald-50/70 p-3">
+                              <div className="flex justify-between text-xs text-slate-600">
+                                <span>Products subtotal</span>
+                                <span>{formatMoney(order?.subtotal ?? "0")}</span>
+                              </div>
+                              <div className="flex justify-between text-xs text-slate-600">
+                                <span>Delivery fee</span>
+                                <span>
+                                  {deliveryFee.trim() !== "" &&
+                                  Number.isFinite(Number(deliveryFee)) &&
+                                  Number(deliveryFee) >= 0
+                                    ? formatMoney(Number(deliveryFee).toFixed(2))
+                                    : "Enter a valid fee"}
+                                </span>
+                              </div>
+                              <div className="flex justify-between border-t border-emerald-200 pt-2 text-sm font-bold text-emerald-900">
+                                <span>Customer total</span>
+                                <span>
+                                  {deliveryFee.trim() !== "" &&
+                                  Number.isFinite(Number(deliveryFee)) &&
+                                  Number(deliveryFee) >= 0 &&
+                                  order
+                                    ? formatMoney(
+                                        (
+                                          Number(order.subtotal) +
+                                          Number(deliveryFee)
+                                        ).toFixed(2),
+                                      )
+                                    : "—"}
+                                </span>
+                              </div>
+                            </div>
+                          </>
+                        )}
                       </section>
                     )}
 
@@ -853,7 +1139,12 @@ function OrderDetailPanel({
 
                     <button
                       type="submit"
-                      disabled={!selectedTransition || transitionLoading}
+                      disabled={
+                        !selectedTransition ||
+                        transitionLoading ||
+                        paymentActionLoading ||
+                        paymentActionNeedsRefresh
+                      }
                       className="inline-flex w-full items-center justify-center rounded-xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       {transitionLoading
@@ -863,6 +1154,21 @@ function OrderDetailPanel({
                   </form>
                 </section>
               )}
+
+              {order &&
+                order.status === "delivered" &&
+                requiresDeliveryPayment &&
+                order.payment_status !== "paid" && (
+                  <div className="rounded-xl border border-amber-200 bg-amber-50 p-4">
+                    <p className="text-sm font-semibold text-amber-900">
+                      Payment verification required
+                    </p>
+                    <p className="mt-1 text-xs leading-5 text-amber-800">
+                      Completion will become available after the backend
+                      confirms this on-delivery M-Pesa payment as paid.
+                    </p>
+                  </div>
+                )}
 
               {availableTransitions.length === 0 && (
                 <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
@@ -889,6 +1195,9 @@ export default function OrderManagement() {
   const [paymentStatus, setPaymentStatus] = useState<
     AdminPaymentStatus | "all"
   >("all");
+  const [overdue, setOverdue] = useState<
+    "all" | "warning" | "escalated"
+  >("all");
   const [page, setPage] = useState(1);
 
   const [loading, setLoading] = useState(true);
@@ -900,6 +1209,10 @@ export default function OrderManagement() {
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState("");
   const [transitionLoading, setTransitionLoading] = useState(false);
+  const [paymentActionLoading, setPaymentActionLoading] = useState(false);
+  const [paymentActionNeedsRefresh, setPaymentActionNeedsRefresh] =
+    useState(false);
+  const [paymentActionMessage, setPaymentActionMessage] = useState("");
   const [successMessage, setSuccessMessage] = useState("");
 
   const refreshOrders = useCallback(() => {
@@ -927,6 +1240,7 @@ export default function OrderManagement() {
             search: search.trim(),
             status,
             paymentStatus,
+            overdue,
           }),
         });
 
@@ -959,11 +1273,22 @@ export default function OrderManagement() {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [page, search, status, paymentStatus, refreshKey]);
+  }, [page, search, status, paymentStatus, overdue, refreshKey]);
 
   async function openOrder(order: AdminOrderListItem) {
+    if (
+      paymentActionLoading ||
+      paymentActionNeedsRefresh ||
+      transitionLoading
+    ) {
+      return;
+    }
+
     setSelectedOrder(null);
     setDetailError("");
+    setPaymentActionMessage("");
+    setPaymentActionNeedsRefresh(false);
+    setPaymentActionLoading(false);
     setDetailLoading(true);
 
     try {
@@ -990,13 +1315,179 @@ export default function OrderManagement() {
     }
   }
 
+  async function refreshSelectedOrder(): Promise<boolean> {
+    if (!selectedOrder) return false;
+
+    try {
+      const response = await fetch(
+        `/api/admin/orders/${selectedOrder.id}`,
+        {
+          method: "GET",
+          credentials: "same-origin",
+          cache: "no-store",
+        },
+      );
+
+      if (!response.ok) {
+        throw new Error(await getErrorMessage(response));
+      }
+
+      const payload = (await response.json()) as AdminOrderDetail;
+      setSelectedOrder(payload);
+      setPaymentActionNeedsRefresh(false);
+      setPaymentActionMessage("Order details refreshed from the backend.");
+      refreshOrders();
+      return true;
+    } catch (error) {
+      setPaymentActionMessage(
+        error instanceof Error
+          ? `${error.message} Payment actions remain blocked until the order can be refreshed.`
+          : "Unable to refresh the order. Payment actions remain blocked.",
+      );
+      return false;
+    }
+  }
+
+  async function handleDeliveryPaymentAction(
+    action: "request" | "reconcile",
+  ) {
+    if (
+      !selectedOrder ||
+      paymentActionLoading ||
+      paymentActionNeedsRefresh ||
+      transitionLoading
+    ) {
+      return;
+    }
+
+    const order = selectedOrder;
+
+    const isEligibleForDeliveryPayment =
+      order.payment_method === "mpesa" &&
+      order.payment_timing === "on_delivery" &&
+      order.status === "delivered";
+
+    const canRequestPayment =
+      isEligibleForDeliveryPayment &&
+      ((order.payment_status === "unpaid" &&
+        order.latest_payment === null) ||
+        (order.payment_status === "failed" &&
+          order.latest_payment?.status === "failed"));
+
+    const canReconcilePayment =
+      isEligibleForDeliveryPayment &&
+      order.payment_status === "pending" &&
+      order.latest_payment?.status === "pending" &&
+      order.latest_payment.can_reconcile;
+
+    if (
+      (action === "request" && !canRequestPayment) ||
+      (action === "reconcile" && !canReconcilePayment)
+    ) {
+      setPaymentActionMessage(
+        "The latest order state does not permit this payment action. Refresh the order and verify its payment status.",
+      );
+      return;
+    }
+
+    const orderId = order.id;
+    setPaymentActionLoading(true);
+    setPaymentActionNeedsRefresh(true);
+    setPaymentActionMessage("");
+
+    let actionMessage = "";
+
+    try {
+      const endpoint =
+        action === "request"
+          ? `/api/admin/orders/${orderId}/payment/request`
+          : `/api/admin/orders/${orderId}/payment/reconcile`;
+
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        cache: "no-store",
+        body: JSON.stringify({}),
+      });
+
+      if (!response.ok) {
+        actionMessage = await getErrorMessage(response);
+      } else {
+        const payload: unknown = await response.json();
+        if (
+          typeof payload === "object" &&
+          payload !== null &&
+          "detail" in payload &&
+          typeof payload.detail === "string"
+        ) {
+          actionMessage = payload.detail;
+        } else {
+          actionMessage =
+            "The payment action was accepted. Refreshing the order status.";
+        }
+
+        if (
+          typeof payload === "object" &&
+          payload !== null &&
+          "customer_message" in payload &&
+          typeof payload.customer_message === "string"
+        ) {
+          actionMessage = payload.customer_message;
+        }
+      }
+    } catch {
+      actionMessage =
+        "The payment request outcome is uncertain. Refreshing the order before allowing another action.";
+    }
+
+    // Always read authoritative order state after the POST, even on errors.
+    try {
+      const refreshResponse = await fetch(
+        `/api/admin/orders/${orderId}`,
+        {
+          method: "GET",
+          credentials: "same-origin",
+          cache: "no-store",
+        },
+      );
+
+      if (!refreshResponse.ok) {
+        throw new Error(await getErrorMessage(refreshResponse));
+      }
+
+      const refreshedOrder =
+        (await refreshResponse.json()) as AdminOrderDetail;
+
+      setSelectedOrder(refreshedOrder);
+      setPaymentActionNeedsRefresh(false);
+      setPaymentActionMessage(actionMessage);
+      refreshOrders();
+    } catch (error) {
+      setPaymentActionNeedsRefresh(true);
+      setPaymentActionMessage(
+        `${actionMessage ? `${actionMessage} ` : ""}${
+          error instanceof Error
+            ? error.message
+            : "The latest order state could not be loaded."
+        } Refresh the order before retrying. No further payment request is allowed yet.`,
+      );
+    } finally {
+      setPaymentActionLoading(false);
+    }
+  }
+
   async function handleTransition(
     nextStatus: AdminOrderStatus,
     note: string,
     manualStockVerified: boolean,
     deliveryFee?: string,
   ) {
-    if (!selectedOrder) return;
+    if (
+      !selectedOrder ||
+      paymentActionLoading ||
+      paymentActionNeedsRefresh
+    ) return;
 
     setTransitionLoading(true);
     setDetailError("");
@@ -1211,6 +1702,27 @@ export default function OrderManagement() {
               </label>
 
               <label>
+                <span className="sr-only">Filter by review age</span>
+                <select
+                  value={overdue}
+                  onChange={(event) => {
+                    setOverdue(
+                      event.target.value as
+                        | "all"
+                        | "warning"
+                        | "escalated",
+                    );
+                    setPage(1);
+                  }}
+                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs font-medium text-slate-700 outline-none focus:border-emerald-500 sm:min-w-44"
+                >
+                  <option value="all">All review ages</option>
+                  <option value="warning">Overdue warning · 24–48h</option>
+                  <option value="escalated">Escalated · 48h+</option>
+                </select>
+              </label>
+
+              <label>
                 <span className="sr-only">Filter by payment status</span>
                 <select
                   value={paymentStatus}
@@ -1322,12 +1834,21 @@ export default function OrderManagement() {
           loading={detailLoading}
           error={detailError}
           onClose={() => {
-            if (transitionLoading) return;
+            if (
+              transitionLoading ||
+              paymentActionLoading ||
+              paymentActionNeedsRefresh
+            ) return;
             setSelectedOrder(null);
             setDetailError("");
           }}
           onTransition={handleTransition}
           transitionLoading={transitionLoading}
+          onPaymentAction={handleDeliveryPaymentAction}
+          onRefreshOrder={refreshSelectedOrder}
+          paymentActionLoading={paymentActionLoading}
+          paymentActionNeedsRefresh={paymentActionNeedsRefresh}
+          paymentActionMessage={paymentActionMessage}
         />
       )}
     </div>

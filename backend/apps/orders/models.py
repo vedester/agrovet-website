@@ -26,6 +26,10 @@ class Order(TimeStampedModel):
         MPESA = "mpesa", "M-Pesa"
         CASH_ON_DELIVERY = "cash_on_delivery", "Cash on delivery"
 
+    class PaymentTiming(models.TextChoices):
+        UPFRONT = "upfront", "Pay now"
+        ON_DELIVERY = "on_delivery", "Pay on delivery"
+
     class PaymentStatus(models.TextChoices):
         UNPAID = "unpaid", "Unpaid"
         PENDING = "pending", "Pending"
@@ -33,10 +37,35 @@ class Order(TimeStampedModel):
         FAILED = "failed", "Failed"
         REFUNDED = "refunded", "Refunded"
 
+    class FulfilmentMethod(models.TextChoices):
+        DELIVERY = "delivery", "Delivery"
+        COLLECTION = "collection", "Collection"
+
     reference = models.CharField(
         max_length=20,
         unique=True,
         default=generate_order_reference,
+        editable=False,
+    )
+
+    payment_access_token_hash = models.CharField(
+        max_length=64,
+        blank=True,
+        default="",
+        help_text="SHA-256 hash used to authorize guest order payment access.",
+    )
+
+    checkout_idempotency_key = models.UUIDField(
+        null=True,
+        blank=True,
+        unique=True,
+        editable=False,
+    )
+
+    checkout_request_hash = models.CharField(
+        max_length=64,
+        blank=True,
+        default="",
         editable=False,
     )
 
@@ -53,7 +82,25 @@ class Order(TimeStampedModel):
     customer_email = models.EmailField(blank=True)
     customer_phone = models.CharField(max_length=30)
 
-    delivery_address = models.TextField()
+    fulfilment_method = models.CharField(
+        max_length=20,
+        choices=FulfilmentMethod.choices,
+        default=FulfilmentMethod.DELIVERY,
+    )
+
+    delivery_location = models.ForeignKey(
+        "website.DeliveryLocation",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="orders",
+    )
+
+    # Preserve the selected delivery details as order-time snapshots.
+    delivery_zone_name = models.CharField(max_length=120, blank=True)
+    delivery_location_name = models.CharField(max_length=120, blank=True)
+
+    delivery_address = models.TextField(blank=True)
     delivery_instructions = models.TextField(blank=True)
 
     status = models.CharField(
@@ -68,12 +115,22 @@ class Order(TimeStampedModel):
         choices=PaymentMethod.choices,
     )
 
+    payment_timing = models.CharField(
+        max_length=20,
+        choices=PaymentTiming.choices,
+        default=PaymentTiming.UPFRONT,
+    )
+
     payment_status = models.CharField(
         max_length=20,
         choices=PaymentStatus.choices,
         default=PaymentStatus.UNPAID,
         db_index=True,
     )
+
+
+
+
 
     subtotal = models.DecimalField(max_digits=12, decimal_places=2)
     delivery_fee = models.DecimalField(
@@ -216,5 +273,170 @@ class OrderStatusHistory(TimeStampedModel):
         return (
             f"{self.order.reference}: "
             f"{self.from_status} -> {self.to_status}"
-        )   
+        )
 
+class Payment(TimeStampedModel):
+    """A single payment attempt made against a customer order."""
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        SUCCESSFUL = "successful", "Successful"
+        FAILED = "failed", "Failed"
+
+    order = models.ForeignKey(
+        Order,
+        on_delete=models.CASCADE,
+        related_name="payments",
+    )
+
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    phone_number = models.CharField(max_length=30)
+
+    status = models.CharField(
+        max_length=20,
+        choices=Status.choices,
+        default=Status.PENDING,
+        db_index=True,
+    )
+
+    merchant_request_id = models.CharField(
+        max_length=100,
+        blank=True,
+        db_index=True,
+    )
+    checkout_request_id = models.CharField(
+        max_length=100,
+        blank=True,
+        null=True,
+        default=None,
+        unique=True,
+    )
+    mpesa_receipt_number = models.CharField(
+        max_length=30,
+        blank=True,
+        null=True,
+        default=None,
+        unique=True,
+    )
+
+        # Callback data is retained until the transaction is independently
+    # verified through Safaricom STK Query.
+    callback_amount = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    callback_phone_number = models.CharField(
+        max_length=30,
+        blank=True,
+    )
+    callback_receipt_number = models.CharField(
+        max_length=30,
+        blank=True,
+    )
+    callback_result_code = models.CharField(
+        max_length=20,
+        blank=True,
+    )
+    callback_result_description = models.TextField(blank=True)
+
+    result_code = models.CharField(max_length=20, blank=True)
+    result_description = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        indexes = [
+            models.Index(
+                fields=["order", "status"],
+                name="payment_order_status_idx",
+            ),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(amount__gt=0),
+                name="payment_amount_gt_0",
+            ),
+        ]
+
+    def __str__(self):
+        return f"Payment attempt for {self.order.reference} ({self.status})"
+
+
+
+class PaymentCallbackLock(TimeStampedModel):
+    """
+    Serialize callback intake and processing for one Safaricom request.
+
+    Rows are retained so concurrent callbacks and post-initiation processing
+    always coordinate through the same database record.
+    """
+
+    checkout_request_id = models.CharField(max_length=100)
+    merchant_request_id = models.CharField(max_length=100)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["checkout_request_id", "merchant_request_id"],
+                name="mpesa_callback_pair_uniq",
+            ),
+        ]
+
+    def __str__(self):
+        return f"M-Pesa callback lock {self.checkout_request_id}"
+
+
+class PaymentCallbackInbox(TimeStampedModel):
+    """
+    Minimal, deduplicated evidence received from the public M-Pesa callback.
+
+    Raw callback payloads are deliberately not retained. Multiple distinct
+    callbacks for the same checkout/merchant pair are preserved so conflicting
+    evidence can be rejected instead of silently overwriting earlier data.
+    """
+
+    checkout_request_id = models.CharField(
+        max_length=100,
+        db_index=True,
+    )
+    merchant_request_id = models.CharField(
+        max_length=100,
+        db_index=True,
+    )
+    callback_result_code = models.CharField(max_length=20)
+    callback_result_description = models.CharField(
+        max_length=255,
+        blank=True,
+    )
+    callback_amount = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    callback_phone_number = models.CharField(
+        max_length=30,
+        blank=True,
+    )
+    callback_receipt_number = models.CharField(
+        max_length=30,
+        blank=True,
+    )
+    fingerprint = models.CharField(
+        max_length=64,
+        unique=True,
+        editable=False,
+    )
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        indexes = [
+            models.Index(
+                fields=["checkout_request_id", "merchant_request_id"],
+                name="mpesa_inbox_ck_merchant_idx",
+            ),
+        ]
+
+    def __str__(self):
+        return f"M-Pesa callback {self.checkout_request_id}"

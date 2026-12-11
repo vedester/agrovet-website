@@ -42,6 +42,8 @@ class ProductListSerializer(serializers.ModelSerializer):
 
     category = CategoryBriefSerializer(read_only=True)
     cover_image = serializers.SerializerMethodField()
+    is_in_stock = serializers.SerializerMethodField()
+    purchasable = serializers.SerializerMethodField()
 
     class Meta:
         model = Product
@@ -54,11 +56,34 @@ class ProductListSerializer(serializers.ModelSerializer):
             "pack_size",
             "price",
             "is_in_stock",
+            "purchasable",
             "requires_advice",
             "is_featured",
             "category",
             "cover_image",
         )
+
+    def get_is_in_stock(self, obj):
+        if obj.stock_quantity is None:
+            return obj.is_in_stock
+
+        available_stock = getattr(obj, "_available_stock", None)
+        if available_stock is not None:
+            return available_stock > 0
+
+        # Safe fallback for serializer use outside public_products().
+        return obj.stock_quantity > 0
+
+    def get_purchasable(self, obj):
+        # Online checkout requires numerical stock tracking.
+        if obj.stock_quantity is None:
+            return False
+
+        available_stock = getattr(obj, "_available_stock", None)
+        if available_stock is not None:
+            return available_stock > 0
+
+        return obj.stock_quantity > 0
 
     def get_cover_image(self, obj):
         cover = obj.cover_image

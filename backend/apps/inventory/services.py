@@ -1,3 +1,4 @@
+# backend/apps/inventory/services.py
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Sum
@@ -217,9 +218,18 @@ def reserve_order_stock(*, order_id, actor, manual_stock_verified=False):
         existing = reservations.get(item.id)
 
         if existing and existing.status == StockReservation.Status.ACTIVE:
-            raise ValidationError(
-                f"Stock for '{item.product_name}' is already reserved."
-            )
+            if (
+                existing.product_id != item.product_id
+                or existing.quantity != item.quantity
+            ):
+                raise ValidationError(
+                    f"The active stock reservation for "
+                    f"'{item.product_name}' does not match the order."
+                )
+
+            # Checkout may already have reserved this item before payment.
+            # Keep the existing reservation; do not create another movement.
+            continue
 
         if existing and existing.status == StockReservation.Status.CONSUMED:
             raise ValidationError(

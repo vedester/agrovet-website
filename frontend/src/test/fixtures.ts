@@ -9,6 +9,7 @@ export const productCardWire = {
   pack_size: "50 kg bag",
   price: "4500.00",
   is_in_stock: false,
+  purchasable: false,
   requires_advice: false,
   is_featured: false,
   category: { name: "Fertilizers", slug: "fertilizers" },

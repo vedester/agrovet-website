@@ -1,0 +1,300 @@
+import hashlib
+import secrets
+from decimal import Decimal
+
+import pytest
+from rest_framework.test import APIClient
+
+from apps.orders.models import Order, Payment
+
+
+pytestmark = pytest.mark.django_db
+
+
+@pytest.fixture
+def guest_payment_order():
+    raw_token = secrets.token_urlsafe(32)
+
+    order = Order.objects.create(
+        customer_name="Jane Buyer",
+        customer_email="jane@example.com",
+        customer_phone="0712345678",
+        delivery_address="Juja, Kiambu, Kenya",
+        status=Order.Status.CONFIRMED,
+        payment_method=Order.PaymentMethod.MPESA,
+        payment_status=Order.PaymentStatus.UNPAID,
+        subtotal=Decimal("500.00"),
+        delivery_fee=Decimal("75.00"),
+        delivery_fee_confirmed=True,
+        total_amount=Decimal("575.00"),
+        payment_access_token_hash=hashlib.sha256(
+            raw_token.encode("utf-8")
+        ).hexdigest(),
+    )
+
+    order.raw_payment_token = raw_token
+    return order
+
+
+@pytest.fixture
+def payment_url(guest_payment_order):
+    return f"/api/v1/orders/{guest_payment_order.reference}/mpesa/"
+
+
+@pytest.fixture
+def payment_payload():
+    return {"phone_number": "0712345678"}
+
+
+@pytest.fixture
+def configured_mpesa(monkeypatch):
+    monkeypatch.setattr(
+        "apps.orders.payment_views.validate_configuration",
+        lambda: None,
+    )
+
+    monkeypatch.setattr(
+        "apps.orders.payment_views.initiate_stk_push",
+        lambda **kwargs: {
+            "merchant_request_id": "merchant-123",
+            "checkout_request_id": "checkout-123",
+            "customer_message": "Success. Request accepted.",
+        },
+    )
+
+
+def test_guest_can_initiate_payment_with_valid_access_token(
+    anon_client,
+    guest_payment_order,
+    payment_url,
+    payment_payload,
+    configured_mpesa,
+    monkeypatch,
+):
+    captured = {}
+
+    def fake_stk_push(**kwargs):
+        captured.update(kwargs)
+        return {
+            "merchant_request_id": "merchant-123",
+            "checkout_request_id": "checkout-123",
+            "customer_message": "Success. Request accepted.",
+        }
+
+    monkeypatch.setattr(
+        "apps.orders.payment_views.initiate_stk_push",
+        fake_stk_push,
+    )
+
+    response = anon_client.post(
+        payment_url,
+        payment_payload,
+        format="json",
+        HTTP_X_ORDER_PAYMENT_TOKEN=guest_payment_order.raw_payment_token,
+    )
+
+    assert response.status_code == 202
+    assert response.data["payment_status"] == Order.PaymentStatus.PENDING
+
+    payment = Payment.objects.get(order=guest_payment_order)
+
+    assert payment.amount == Decimal("575.00")
+    assert payment.phone_number == "254712345678"
+    assert payment.status == Payment.Status.PENDING
+    assert payment.merchant_request_id == "merchant-123"
+    assert payment.checkout_request_id == "checkout-123"
+
+    guest_payment_order.refresh_from_db()
+    assert guest_payment_order.payment_status == Order.PaymentStatus.PENDING
+
+    assert captured == {
+        "phone_number": "254712345678",
+        "amount": Decimal("575.00"),
+        "account_reference": "AGV" + guest_payment_order.reference[-9:],
+        "description": f"Order {guest_payment_order.reference}",
+    }
+
+
+def test_guest_cannot_initiate_payment_without_access_token(
+    anon_client,
+    guest_payment_order,
+    payment_url,
+    payment_payload,
+    configured_mpesa,
+):
+    response = anon_client.post(
+        payment_url,
+        payment_payload,
+        format="json",
+    )
+
+    assert response.status_code == 404
+    assert Payment.objects.filter(order=guest_payment_order).count() == 0
+
+
+def test_invalid_guest_access_token_is_rejected(
+    anon_client,
+    guest_payment_order,
+    payment_url,
+    payment_payload,
+    configured_mpesa,
+):
+    response = anon_client.post(
+        payment_url,
+        payment_payload,
+        format="json",
+        HTTP_X_ORDER_PAYMENT_TOKEN="invalid-token",
+    )
+
+    assert response.status_code == 404
+    assert Payment.objects.filter(order=guest_payment_order).count() == 0
+
+
+def test_payment_is_rejected_before_order_confirmation(
+    anon_client,
+    guest_payment_order,
+    payment_url,
+    payment_payload,
+    configured_mpesa,
+):
+    guest_payment_order.status = Order.Status.PENDING_CONFIRMATION
+    guest_payment_order.save(update_fields=["status"])
+
+    response = anon_client.post(
+        payment_url,
+        payment_payload,
+        format="json",
+        HTTP_X_ORDER_PAYMENT_TOKEN=guest_payment_order.raw_payment_token,
+    )
+
+    assert response.status_code == 400
+    assert Payment.objects.filter(order=guest_payment_order).count() == 0
+
+
+def test_payment_is_rejected_until_delivery_fee_is_confirmed(
+    anon_client,
+    guest_payment_order,
+    payment_url,
+    payment_payload,
+    configured_mpesa,
+):
+    guest_payment_order.delivery_fee_confirmed = False
+    guest_payment_order.save(update_fields=["delivery_fee_confirmed"])
+
+    response = anon_client.post(
+        payment_url,
+        payment_payload,
+        format="json",
+        HTTP_X_ORDER_PAYMENT_TOKEN=guest_payment_order.raw_payment_token,
+    )
+
+    assert response.status_code == 400
+    assert Payment.objects.filter(order=guest_payment_order).count() == 0
+
+
+def test_cash_on_delivery_order_cannot_use_mpesa_endpoint(
+    anon_client,
+    guest_payment_order,
+    payment_url,
+    payment_payload,
+    configured_mpesa,
+):
+    guest_payment_order.payment_method = Order.PaymentMethod.CASH_ON_DELIVERY
+    guest_payment_order.save(update_fields=["payment_method"])
+
+    response = anon_client.post(
+        payment_url,
+        payment_payload,
+        format="json",
+        HTTP_X_ORDER_PAYMENT_TOKEN=guest_payment_order.raw_payment_token,
+    )
+
+    assert response.status_code == 400
+    assert Payment.objects.filter(order=guest_payment_order).count() == 0
+
+
+def test_already_paid_order_cannot_start_another_payment(
+    anon_client,
+    guest_payment_order,
+    payment_url,
+    payment_payload,
+    configured_mpesa,
+):
+    guest_payment_order.payment_status = Order.PaymentStatus.PAID
+    guest_payment_order.save(update_fields=["payment_status"])
+
+    response = anon_client.post(
+        payment_url,
+        payment_payload,
+        format="json",
+        HTTP_X_ORDER_PAYMENT_TOKEN=guest_payment_order.raw_payment_token,
+    )
+
+    assert response.status_code == 409
+    assert Payment.objects.filter(order=guest_payment_order).count() == 0
+
+
+def test_existing_pending_attempt_blocks_duplicate_stk_request(
+    anon_client,
+    guest_payment_order,
+    payment_url,
+    payment_payload,
+    configured_mpesa,
+):
+    Payment.objects.create(
+        order=guest_payment_order,
+        amount=guest_payment_order.total_amount,
+        phone_number="254712345678",
+        status=Payment.Status.PENDING,
+    )
+
+    guest_payment_order.payment_status = Order.PaymentStatus.PENDING
+    guest_payment_order.save(update_fields=["payment_status"])
+
+    response = anon_client.post(
+        payment_url,
+        payment_payload,
+        format="json",
+        HTTP_X_ORDER_PAYMENT_TOKEN=guest_payment_order.raw_payment_token,
+    )
+
+    assert response.status_code == 409
+    assert Payment.objects.filter(order=guest_payment_order).count() == 1
+
+
+def test_pending_order_status_without_pending_attempt_blocks_retry(
+    anon_client,
+    guest_payment_order,
+    payment_url,
+    payment_payload,
+    configured_mpesa,
+):
+    guest_payment_order.payment_status = Order.PaymentStatus.PENDING
+    guest_payment_order.save(update_fields=["payment_status"])
+
+    response = anon_client.post(
+        payment_url,
+        payment_payload,
+        format="json",
+        HTTP_X_ORDER_PAYMENT_TOKEN=guest_payment_order.raw_payment_token,
+    )
+
+    assert response.status_code == 409
+    assert Payment.objects.filter(order=guest_payment_order).count() == 0
+
+
+def test_invalid_phone_number_does_not_create_payment(
+    anon_client,
+    guest_payment_order,
+    payment_url,
+    configured_mpesa,
+):
+    response = anon_client.post(
+        payment_url,
+        {"phone_number": "12345"},
+        format="json",
+        HTTP_X_ORDER_PAYMENT_TOKEN=guest_payment_order.raw_payment_token,
+    )
+
+    assert response.status_code == 400
+    assert Payment.objects.filter(order=guest_payment_order).count() == 0

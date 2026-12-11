@@ -159,8 +159,9 @@ export default function CartPage() {
               </div>
 
               <p className="mt-4 text-xs leading-5 text-ink-soft">
-                Product availability, final prices and delivery fee will be
-                confirmed by the seller after you submit your order.
+                Your cart does not reserve stock. At checkout, the server checks
+                availability and recalculates product prices and delivery charges
+                before creating your order.
               </p>
 
               <Link

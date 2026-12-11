@@ -3,8 +3,13 @@ from decimal import Decimal
 import pytest
 from rest_framework.test import APIClient
 
+from django.contrib.auth import get_user_model
+from django.utils import timezone
+
 from apps.catalog.models import Category, ProductImage
 from apps.catalog.tests.helpers import make_image, make_product
+from apps.inventory.models import StockReservation
+from apps.orders.models import Order, OrderItem
 
 pytestmark = pytest.mark.django_db
 
@@ -34,6 +39,43 @@ def dairy(feeds):
 
 def skus(response):
     return [item["sku"] for item in response.data["results"]]
+
+
+def create_active_reservation(product, quantity):
+    actor = get_user_model().objects.create_user(
+        email=f"reservation-{product.sku.lower()}@example.com",
+        password="test-password",
+        is_staff=True,
+    )
+    order = Order.objects.create(
+        customer=actor,
+        customer_name="Test Customer",
+        customer_email="customer@example.com",
+        customer_phone="0712345678",
+        delivery_address="Juja, Kenya",
+        payment_method=Order.PaymentMethod.MPESA,
+        subtotal=Decimal("500.00"),
+        delivery_fee=Decimal("0.00"),
+        total_amount=Decimal("500.00"),
+    )
+    item = OrderItem.objects.create(
+        order=order,
+        product=product,
+        product_name=product.name,
+        sku=product.sku,
+        pack_size=product.pack_size,
+        quantity=quantity,
+        unit_price=Decimal("100.00"),
+        stock_tracked=True,
+    )
+    return StockReservation.objects.create(
+        order=order,
+        order_item=item,
+        product=product,
+        quantity=quantity,
+        status=StockReservation.Status.ACTIVE,
+        reserved_at=timezone.now(),
+    )
 
 
 def test_product_list_is_public_and_hides_internal_fields(api, vet):
@@ -87,13 +129,69 @@ def test_category_filter_includes_subcategories(api, feeds, dairy, vet):
 
 def test_stock_price_and_featured_filters(api, vet):
     make_product(vet, "CHEAP", price=Decimal("100"), stock_quantity=5)
-    make_product(vet, "MID", price=Decimal("500"), stock_quantity=0)
-    make_product(vet, "PRICEY", price=Decimal("900"), is_featured=True)
+    make_product(vet, "MID", price=Decimal("500"), stock_quantity=5)
+    make_product(
+        vet,
+        "PRICEY",
+        price=Decimal("900"),
+        is_featured=True,
+        stock_quantity=3,
+    )
+    make_product(vet, "OUT", price=Decimal("400"), stock_quantity=0)
 
-    assert sorted(skus(api.get(PRODUCTS, {"in_stock": "true"}))) == ["CHEAP", "PRICEY"]
-    assert skus(api.get(PRODUCTS, {"in_stock": "false"})) == ["MID"]
-    assert skus(api.get(PRODUCTS, {"min_price": "200", "max_price": "600"})) == ["MID"]
+    assert sorted(skus(api.get(PRODUCTS, {"in_stock": "true"}))) == [
+        "CHEAP",
+        "MID",
+        "PRICEY",
+    ]
+    assert skus(api.get(PRODUCTS, {"in_stock": "false"})) == []
+    assert skus(api.get(PRODUCTS, {"min_price": "200", "max_price": "600"})) == [
+        "MID"
+    ]
     assert skus(api.get(PRODUCTS, {"featured": "true"})) == ["PRICEY"]
+
+
+def test_fully_reserved_product_is_hidden_but_partially_reserved_product_remains(
+    api, vet
+):
+    fully_reserved = make_product(vet, "FULL", stock_quantity=5)
+    partially_reserved = make_product(vet, "PARTIAL", stock_quantity=5)
+
+    create_active_reservation(fully_reserved, 5)
+    create_active_reservation(partially_reserved, 3)
+
+    response = api.get(PRODUCTS)
+    assert response.status_code == 200
+    assert skus(response) == ["PARTIAL"]
+
+    item = response.data["results"][0]
+    assert item["is_in_stock"] is True
+    assert item["purchasable"] is True
+
+
+def test_released_reservation_restores_public_availability(api, vet):
+    product = make_product(vet, "RELEASED", stock_quantity=5)
+    reservation = create_active_reservation(product, 5)
+
+    reservation.status = StockReservation.Status.RELEASED
+    reservation.save(update_fields=["status"])
+
+    response = api.get(PRODUCTS)
+    assert response.status_code == 200
+    assert skus(response) == ["RELEASED"]
+    assert response.data["results"][0]["purchasable"] is True
+
+
+def test_manually_managed_product_is_enquiry_only(api, vet):
+    make_product(vet, "MANUAL")
+
+    response = api.get(PRODUCTS)
+    assert response.status_code == 200
+    assert skus(response) == ["MANUAL"]
+
+    item = response.data["results"][0]
+    assert item["is_in_stock"] is True
+    assert item["purchasable"] is False
 
 
 def test_ordering_is_stable_and_unknown_fields_are_ignored(api, vet):

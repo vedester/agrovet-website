@@ -1,6 +1,10 @@
 import pytest
 
-from apps.website.models import SiteSettings
+from apps.website.models import (
+    DeliveryLocation,
+    DeliveryZone,
+    SiteSettings,
+)
 from apps.website.validators import default_opening_hours
 
 pytestmark = pytest.mark.django_db
@@ -116,3 +120,280 @@ def test_partial_update_keeps_other_fields_and_put_is_not_allowed(staff_client):
     assert current["tagline"] == "New tagline"
     assert "updated_at" in current
     assert staff_client.put(STAFF, {}, format="json").status_code == 405
+
+
+
+
+DELIVERY_PUBLIC = f"{PUBLIC}delivery/"
+DELIVERY_ZONES = f"{STAFF}delivery/zones/"
+DELIVERY_LOCATIONS = f"{STAFF}delivery/locations/"
+
+
+def test_public_delivery_options_only_show_active_zones_and_locations(
+    anon_client,
+):
+    active_zone = DeliveryZone.objects.create(name="Juja")
+    inactive_zone = DeliveryZone.objects.create(
+        name="Thika",
+        is_active=False,
+    )
+    empty_zone = DeliveryZone.objects.create(name="Ruiru")
+
+    DeliveryLocation.objects.create(
+        zone=active_zone,
+        name="Juja Gate",
+        delivery_fee="100.00",
+        free_delivery_threshold="2000.00",
+    )
+    DeliveryLocation.objects.create(
+        zone=active_zone,
+        name="Juja Town",
+        delivery_fee="150.00",
+        is_active=False,
+    )
+    DeliveryLocation.objects.create(
+        zone=inactive_zone,
+        name="Thika Town",
+        delivery_fee="200.00",
+    )
+
+    response = anon_client.get(DELIVERY_PUBLIC)
+
+    assert response.status_code == 200
+    assert "public" in response["Cache-Control"]
+    assert len(response.data["zones"]) == 1
+
+    zone = response.data["zones"][0]
+    assert zone["id"] == active_zone.id
+    assert zone["name"] == "Juja"
+    assert zone["locations"] == [
+        {
+            "id": active_zone.locations.get(name="Juja Gate").id,
+            "name": "Juja Gate",
+            "delivery_fee": "100.00",
+            "free_delivery_threshold": "2000.00",
+        }
+    ]
+
+
+def test_public_delivery_options_ignore_invalid_tokens_and_are_read_only(
+    anon_client,
+):
+    anon_client.credentials(
+        HTTP_AUTHORIZATION="Bearer not-a-real-token"
+    )
+
+    assert anon_client.get(DELIVERY_PUBLIC).status_code == 200
+    assert anon_client.post(
+        DELIVERY_PUBLIC,
+        {},
+        format="json",
+    ).status_code == 405
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        DELIVERY_ZONES,
+        f"{DELIVERY_ZONES}1/",
+        DELIVERY_LOCATIONS,
+        f"{DELIVERY_LOCATIONS}1/",
+    ],
+)
+def test_delivery_management_requires_staff(
+    anon_client,
+    plain_client,
+    url,
+):
+    assert anon_client.get(url).status_code == 401
+    assert plain_client.get(url).status_code == 403
+
+
+def test_staff_can_create_and_update_delivery_zone(staff_client):
+    response = staff_client.post(
+        DELIVERY_ZONES,
+        {
+            "name": "Juja",
+            "is_active": True,
+            "sort_order": 1,
+        },
+        format="json",
+    )
+
+    assert response.status_code == 201, response.data
+    zone_id = response.data["id"]
+
+    update = staff_client.patch(
+        f"{DELIVERY_ZONES}{zone_id}/",
+        {
+            "name": "Juja and Surrounding Areas",
+            "sort_order": 2,
+        },
+        format="json",
+    )
+
+    assert update.status_code == 200, update.data
+    assert update.data["name"] == "Juja and Surrounding Areas"
+    assert update.data["sort_order"] == 2
+
+
+def test_staff_can_create_and_update_delivery_location(staff_client):
+    zone = DeliveryZone.objects.create(name="Juja")
+
+    response = staff_client.post(
+        DELIVERY_LOCATIONS,
+        {
+            "zone": zone.id,
+            "name": "Juja Gate",
+            "delivery_fee": "100.00",
+            "free_delivery_threshold": "2000.00",
+            "is_active": True,
+            "sort_order": 1,
+        },
+        format="json",
+    )
+
+    assert response.status_code == 201, response.data
+    location_id = response.data["id"]
+    assert response.data["zone_name"] == "Juja"
+
+    update = staff_client.patch(
+        f"{DELIVERY_LOCATIONS}{location_id}/",
+        {
+            "delivery_fee": "150.00",
+            "free_delivery_threshold": None,
+        },
+        format="json",
+    )
+
+    assert update.status_code == 200, update.data
+    assert update.data["delivery_fee"] == "150.00"
+    assert update.data["free_delivery_threshold"] is None
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("delivery_fee", "-1.00"),
+        ("free_delivery_threshold", "-1.00"),
+    ],
+)
+def test_staff_cannot_create_location_with_negative_amounts(
+    staff_client,
+    field,
+    value,
+):
+    zone = DeliveryZone.objects.create(name="Juja")
+
+    payload = {
+        "zone": zone.id,
+        "name": "Juja Gate",
+        "delivery_fee": "100.00",
+        "free_delivery_threshold": "2000.00",
+    }
+    payload[field] = value
+
+    response = staff_client.post(
+        DELIVERY_LOCATIONS,
+        payload,
+        format="json",
+    )
+
+    assert response.status_code == 400
+    assert field in response.data
+
+
+def test_staff_cannot_create_duplicate_location_name_in_same_zone(
+    staff_client,
+):
+    zone = DeliveryZone.objects.create(name="Juja")
+
+    DeliveryLocation.objects.create(
+        zone=zone,
+        name="Juja Gate",
+        delivery_fee="100.00",
+    )
+
+    response = staff_client.post(
+        DELIVERY_LOCATIONS,
+        {
+            "zone": zone.id,
+            "name": "juja gate",
+            "delivery_fee": "150.00",
+        },
+        format="json",
+    )
+
+    assert response.status_code == 400
+    assert "name" in response.data
+
+
+def test_same_location_name_is_allowed_in_different_zones(staff_client):
+    first_zone = DeliveryZone.objects.create(name="Juja")
+    second_zone = DeliveryZone.objects.create(name="Thika")
+
+    DeliveryLocation.objects.create(
+        zone=first_zone,
+        name="Town Centre",
+        delivery_fee="100.00",
+    )
+
+    response = staff_client.post(
+        DELIVERY_LOCATIONS,
+        {
+            "zone": second_zone.id,
+            "name": "Town Centre",
+            "delivery_fee": "150.00",
+        },
+        format="json",
+    )
+
+    assert response.status_code == 201, response.data
+
+
+def test_delivery_management_does_not_allow_put_or_delete(staff_client):
+    zone = DeliveryZone.objects.create(name="Juja")
+
+    location = DeliveryLocation.objects.create(
+        zone=zone,
+        name="Juja Gate",
+        delivery_fee="100.00",
+    )
+
+    assert staff_client.put(
+        f"{DELIVERY_ZONES}{zone.id}/",
+        {},
+        format="json",
+    ).status_code == 405
+
+    assert staff_client.delete(
+        f"{DELIVERY_ZONES}{zone.id}/",
+    ).status_code == 405
+
+    assert staff_client.put(
+        f"{DELIVERY_LOCATIONS}{location.id}/",
+        {},
+        format="json",
+    ).status_code == 405
+
+    assert staff_client.delete(
+        f"{DELIVERY_LOCATIONS}{location.id}/",
+    ).status_code == 405
+
+def test_staff_cannot_create_duplicate_zone_name_case_insensitively(
+    staff_client,
+):
+    DeliveryZone.objects.create(name="Juja")
+
+    response = staff_client.post(
+        DELIVERY_ZONES,
+        {
+            "name": "juja",
+            "is_active": True,
+            "sort_order": 0,
+        },
+        format="json",
+    )
+
+    assert response.status_code == 400
+    assert "name" in response.data

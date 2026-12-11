@@ -1,8 +1,11 @@
 from rest_framework import serializers
 
 from apps.core.serializers import ModelCleanSerializerMixin
-
-from .models import SiteSettings
+from .models import (
+    DeliveryLocation,
+    DeliveryZone,
+    SiteSettings,
+)
 from .phone import normalise_whatsapp
 from .validators import https_url, validate_opening_hours
 
@@ -82,3 +85,136 @@ class StaffSiteSettingsSerializer(ModelCleanSerializerMixin, serializers.ModelSe
             return normalise_whatsapp(value)
         except ValueError as exc:
             raise serializers.ValidationError(str(exc)) from exc
+
+
+class PublicDeliveryLocationSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = DeliveryLocation
+        fields = (
+            "id",
+            "name",
+            "delivery_fee",
+            "free_delivery_threshold",
+        )
+        read_only_fields = fields
+
+
+class PublicDeliveryZoneSerializer(serializers.ModelSerializer):
+    locations = serializers.SerializerMethodField()
+
+    class Meta:
+        model = DeliveryZone
+        fields = ("id", "name", "locations")
+        read_only_fields = fields
+
+    def get_locations(self, obj):
+        return PublicDeliveryLocationSerializer(
+            obj.active_locations,
+            many=True,
+        ).data
+
+
+class StaffDeliveryZoneSerializer(
+    ModelCleanSerializerMixin,
+    serializers.ModelSerializer,
+
+):
+    def validate_name(self, value):
+        duplicates = DeliveryZone.objects.filter(name__iexact=value)
+
+        if self.instance:
+            duplicates = duplicates.exclude(pk=self.instance.pk)
+
+        if duplicates.exists():
+            raise serializers.ValidationError(
+                "A delivery zone with this name already exists."
+            )
+
+        return value
+    class Meta:
+        model = DeliveryZone
+        fields = (
+            "id",
+            "name",
+            "is_active",
+            "sort_order",
+            "created_at",
+            "updated_at",
+        )
+        read_only_fields = ("id", "created_at", "updated_at")
+
+
+class StaffDeliveryLocationSerializer(
+    ModelCleanSerializerMixin,
+    serializers.ModelSerializer,
+):
+    zone_name = serializers.CharField(
+        source="zone.name",
+        read_only=True,
+    )
+
+    delivery_fee = serializers.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        min_value=0,
+    )
+
+    free_delivery_threshold = serializers.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        min_value=0,
+        required=False,
+        allow_null=True,
+    )
+
+    class Meta:
+        model = DeliveryLocation
+        fields = (
+            "id",
+            "zone",
+            "zone_name",
+            "name",
+            "delivery_fee",
+            "free_delivery_threshold",
+            "is_active",
+            "sort_order",
+            "created_at",
+            "updated_at",
+        )
+        read_only_fields = (
+            "id",
+            "zone_name",
+            "created_at",
+            "updated_at",
+        )
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+
+        zone = attrs.get(
+            "zone",
+            self.instance.zone if self.instance else None,
+        )
+        name = attrs.get(
+            "name",
+            self.instance.name if self.instance else None,
+        )
+
+        if zone and name:
+            duplicates = DeliveryLocation.objects.filter(
+                zone=zone,
+                name__iexact=name,
+            )
+
+            if self.instance:
+                duplicates = duplicates.exclude(pk=self.instance.pk)
+
+            if duplicates.exists():
+                raise serializers.ValidationError({
+                    "name": (
+                        "A delivery location with this name "
+                        "already exists in this zone."
+                    )
+                })
+
+        return attrs

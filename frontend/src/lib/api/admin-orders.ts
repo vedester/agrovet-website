@@ -35,6 +35,44 @@ export const paymentMethodSchema = z.enum([
   "cash_on_delivery",
 ]);
 
+export const paymentTimingSchema = z.enum(["upfront", "on_delivery"]);
+export const fulfilmentMethodSchema = z.enum(["delivery", "collection"]);
+export const paymentAttemptStatusSchema = z.enum([
+  "pending",
+  "successful",
+  "failed",
+]);
+
+export const adminOrderPaymentAttemptSchema = z.object({
+  id: z.number(),
+  amount: decimalSchema,
+  phone_number: z.string(),
+  status: paymentAttemptStatusSchema,
+  status_label: z.string(),
+  mpesa_receipt_number: z.string().nullable(),
+  created_at: z.string(),
+  can_reconcile: z.boolean(),
+});
+
+const latestPaymentSchema = adminOrderPaymentAttemptSchema.nullable();
+
+export const adminDeliveryMpesaRequestResponseSchema = z.object({
+  detail: z.string(),
+  payment_status: paymentStatusSchema,
+  payment_attempt_status: paymentAttemptStatusSchema.optional(),
+  payment_attempt_id: z.number().optional(),
+  amount: decimalSchema.optional(),
+  phone_number: z.string().optional(),
+  customer_message: z.string().optional(),
+});
+
+export const adminDeliveryMpesaReconcileResponseSchema = z.object({
+  detail: z.string(),
+  payment_status: paymentStatusSchema,
+  payment_attempt_status: paymentAttemptStatusSchema.optional(),
+  payment_attempt_id: z.number().optional(),
+});
+
 export const adminOrderListItemSchema = z.object({
   id: z.number(),
   reference: z.string(),
@@ -45,13 +83,17 @@ export const adminOrderListItemSchema = z.object({
   status_label: z.string(),
   payment_method: paymentMethodSchema,
   payment_method_label: z.string(),
+  payment_timing: paymentTimingSchema,
+  payment_timing_label: z.string(),
   payment_status: paymentStatusSchema,
   payment_status_label: z.string(),
+  latest_payment: latestPaymentSchema,
   subtotal: decimalSchema,
   delivery_fee: decimalSchema,
   delivery_fee_confirmed: z.boolean(),
   total_amount: decimalSchema,
   item_count: z.number(),
+  review_age_level: z.enum(["normal", "warning", "escalated"]),
   created_at: z.string(),
   updated_at: z.string(),
 });
@@ -79,8 +121,12 @@ export const adminOrderStatusHistorySchema = z.object({
   created_at: z.string(),
 });
 
-export const adminOrderDetailSchema = adminOrderListItemSchema.omit({ item_count: true }).extend({
+export const adminOrderDetailSchema = adminOrderListItemSchema.omit({
+  item_count: true,
+  review_age_level: true,
+}).extend({
   customer: z.number().nullable(),
+  fulfilment_method: fulfilmentMethodSchema,
   delivery_address: z.string(),
   delivery_instructions: z.string(),
   seller_notes: z.string(),
@@ -109,6 +155,15 @@ const transitionResponseSchema = z.object({
 export type AdminOrderStatus = z.infer<typeof orderStatusSchema>;
 export type AdminPaymentStatus = z.infer<typeof paymentStatusSchema>;
 export type AdminPaymentMethod = z.infer<typeof paymentMethodSchema>;
+export type AdminPaymentTiming = z.infer<typeof paymentTimingSchema>;
+export type AdminFulfilmentMethod = z.infer<typeof fulfilmentMethodSchema>;
+export type AdminPaymentAttempt = z.infer<typeof adminOrderPaymentAttemptSchema>;
+export type AdminDeliveryMpesaRequestResponse = z.infer<
+  typeof adminDeliveryMpesaRequestResponseSchema
+>;
+export type AdminDeliveryMpesaReconcileResponse = z.infer<
+  typeof adminDeliveryMpesaReconcileResponseSchema
+>;
 export type AdminOrderListItem = z.infer<typeof adminOrderListItemSchema>;
 export type AdminOrderItem = z.infer<typeof adminOrderItemSchema>;
 export type AdminOrderStatusHistory = z.infer<
@@ -123,6 +178,7 @@ export type AdminOrderQuery = {
   search?: string;
   status?: AdminOrderStatus | "all";
   paymentStatus?: AdminPaymentStatus | "all";
+  overdue?: "all" | "warning" | "escalated";
 };
 
 export type OrderTransitionInput = {
@@ -234,6 +290,7 @@ export async function getAdminOrders(
       status: query.status === "all" ? undefined : query.status,
       payment_status:
         query.paymentStatus === "all" ? undefined : query.paymentStatus,
+      overdue: query.overdue === "all" ? undefined : query.overdue,
     }),
   );
 }
@@ -259,5 +316,37 @@ export async function transitionAdminOrder(
       method: "POST",
       body: input,
     }),
+  );
+}
+
+export async function requestAdminDeliveryMpesaPayment(
+  orderId: number,
+): Promise<AdminDeliveryMpesaRequestResponse> {
+  const path = `${ORDERS_PATH}${orderId}/payment/request/`;
+
+  return withAdminAccessToken(path, (accessToken) =>
+    requestOrdersBackend(
+      path,
+      accessToken,
+      adminDeliveryMpesaRequestResponseSchema,
+      {},
+      { method: "POST", body: {} },
+    ),
+  );
+}
+
+export async function reconcileAdminDeliveryMpesaPayment(
+  orderId: number,
+): Promise<AdminDeliveryMpesaReconcileResponse> {
+  const path = `${ORDERS_PATH}${orderId}/payment/reconcile/`;
+
+  return withAdminAccessToken(path, (accessToken) =>
+    requestOrdersBackend(
+      path,
+      accessToken,
+      adminDeliveryMpesaReconcileResponseSchema,
+      {},
+      { method: "POST", body: {} },
+    ),
   );
 }

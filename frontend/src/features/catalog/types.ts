@@ -16,6 +16,7 @@ type ProductBase = {
   packSize: string;
   price: Money;
   inStock: boolean;
+  purchasable: boolean;
   requiresAdvice: boolean;
   featured: boolean;
 };

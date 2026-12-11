@@ -36,6 +36,10 @@ const nextConfig: NextConfig = {
     return [
       { source: "/api/shop/site", destination: `${backend}/api/v1/site/` },
       {
+        source: "/api/shop/site/delivery",
+        destination: `${backend}/api/v1/site/delivery/`,
+      },
+      {
         source: "/api/shop/catalog/categories",
         destination: `${backend}/api/v1/catalog/categories/`,
       },

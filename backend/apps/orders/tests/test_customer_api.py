@@ -1,11 +1,16 @@
+import uuid
+import hashlib
 from decimal import Decimal
 
 import pytest
 from rest_framework.test import APIClient
 
+from apps.website.models import DeliveryLocation, DeliveryZone
+
 from apps.catalog.models import Category
 from apps.catalog.tests.helpers import make_product
 from apps.orders.models import Order, OrderItem, OrderStatusHistory
+from apps.inventory.models import StockReservation
 
 
 pytestmark = pytest.mark.django_db
@@ -48,17 +53,32 @@ def product(category):
         "CUST-001",
         name="Customer Order Product",
         pack_size="1 kg",
+        stock_quantity=20,
     )
 
 
 def checkout_payload(product, **overrides):
+    zone, _ = DeliveryZone.objects.get_or_create(
+        name="Juja",
+    )
+
+    location, _ = DeliveryLocation.objects.get_or_create(
+        zone=zone,
+        name="Juja Gate C",
+        defaults={
+            "delivery_fee": Decimal("75.00"),
+        },
+    )
+
     payload = {
         "customer_name": "Jane Buyer",
         "customer_email": "jane@example.com",
         "customer_phone": "0712345678",
+        "fulfilment_method": Order.FulfilmentMethod.DELIVERY,
+        "delivery_location_id": location.id,
         "delivery_address": "Juja, Kiambu, Kenya",
         "delivery_instructions": "Call before delivery.",
-        "payment_method": Order.PaymentMethod.CASH_ON_DELIVERY,
+        "payment_method": Order.PaymentMethod.MPESA,
         "items": [
             {
                 "product_id": product.id,
@@ -69,37 +89,219 @@ def checkout_payload(product, **overrides):
     payload.update(overrides)
     return payload
 
+def post_checkout(client, payload, key=None, **kwargs):
+    key = key or uuid.uuid4()
+    request_format = kwargs.pop("format", "json")
+
+    return client.post(
+        CUSTOMER_ORDERS_URL,
+        payload,
+        format=request_format,
+        HTTP_IDEMPOTENCY_KEY=str(key),
+        **kwargs,
+    )
 
 def test_guest_can_place_order(anon_client, product):
-    response = anon_client.post(
-        CUSTOMER_ORDERS_URL,
+    response = post_checkout(
+        anon_client,
         checkout_payload(product),
-        format="json",
     )
 
     assert response.status_code == 201, response.data
 
     order = Order.objects.get(reference=response.data["order"]["reference"])
 
+    raw_token = response.data["payment_access_token"]
+    assert isinstance(raw_token, str)
+    assert len(raw_token) >= 40
+    assert order.payment_access_token_hash == hashlib.sha256(
+        raw_token.encode("utf-8")
+    ).hexdigest()
+    assert order.payment_access_token_hash != raw_token
+
     assert order.customer is None
     assert order.customer_name == "Jane Buyer"
     assert order.status == Order.Status.PENDING_CONFIRMATION
-    assert order.payment_method == Order.PaymentMethod.CASH_ON_DELIVERY
+    assert order.payment_method == Order.PaymentMethod.MPESA
     assert order.payment_status == Order.PaymentStatus.UNPAID
     assert order.subtotal == product.price * 2
-    assert order.delivery_fee == Decimal("0.00")
-    assert order.delivery_fee_confirmed is False
-    assert order.total_amount == order.subtotal
+    assert order.fulfilment_method == Order.FulfilmentMethod.DELIVERY
+    assert order.delivery_location_id is not None
+    assert order.delivery_zone_name == "Juja"
+    assert order.delivery_location_name == "Juja Gate C"
+    assert order.delivery_fee == Decimal("75.00")
+    assert order.delivery_fee_confirmed is True
+    assert order.total_amount == order.subtotal + Decimal("75.00")
 
     item = OrderItem.objects.get(order=order)
     assert item.product == product
     assert item.quantity == 2
     assert item.unit_price == product.price
 
+    reservation = StockReservation.objects.get(order_item=item)
+    assert reservation.order == order
+    assert reservation.product == product
+    assert reservation.quantity == 2
+    assert reservation.status == StockReservation.Status.ACTIVE
+
     history = OrderStatusHistory.objects.get(order=order)
     assert history.from_status == ""
     assert history.to_status == Order.Status.PENDING_CONFIRMATION
     assert history.actor is None
+
+def test_checkout_retry_returns_original_order_and_token(
+    anon_client,
+    product,
+):
+    key = uuid.uuid4()
+    payload = checkout_payload(product)
+
+    first = post_checkout(anon_client, payload, key=key)
+    assert first.status_code == 201, first.data
+
+    second = post_checkout(anon_client, payload, key=key)
+    assert second.status_code == 201, second.data
+
+    assert second.data["order"]["reference"] == (
+        first.data["order"]["reference"]
+    )
+    assert second.data["payment_access_token"] == (
+        first.data["payment_access_token"]
+    )
+
+    assert Order.objects.count() == 1
+    assert StockReservation.objects.count() == 1
+
+
+def test_checkout_retry_returns_original_order_after_location_deactivation(
+    anon_client,
+    product,
+):
+    key = uuid.uuid4()
+    payload = checkout_payload(product)
+
+    first = post_checkout(anon_client, payload, key=key)
+    assert first.status_code == 201, first.data
+
+    original_reference = first.data["order"]["reference"]
+    original_token = first.data["payment_access_token"]
+
+    location = DeliveryLocation.objects.get(
+        pk=payload["delivery_location_id"]
+    )
+    location.is_active = False
+    location.save(update_fields=["is_active"])
+
+    second = post_checkout(anon_client, payload, key=key)
+
+    assert second.status_code == 201, second.data
+    assert second.data["order"]["reference"] == original_reference
+    assert second.data["payment_access_token"] == original_token
+
+    assert Order.objects.count() == 1
+    assert StockReservation.objects.count() == 1
+
+
+def test_checkout_rejects_reused_key_with_changed_payload(
+    anon_client,
+    product,
+):
+    key = uuid.uuid4()
+
+    first = post_checkout(
+        anon_client,
+        checkout_payload(product),
+        key=key,
+    )
+    assert first.status_code == 201, first.data
+
+    changed_payload = checkout_payload(
+        product,
+        customer_name="Different Customer",
+    )
+
+    second = post_checkout(
+        anon_client,
+        changed_payload,
+        key=key,
+    )
+
+    assert second.status_code == 409
+    assert Order.objects.count() == 1
+    assert StockReservation.objects.count() == 1
+
+
+def test_checkout_requires_valid_idempotency_key(
+    anon_client,
+    product,
+):
+    response = anon_client.post(
+        CUSTOMER_ORDERS_URL,
+        checkout_payload(product),
+        format="json",
+    )
+
+    assert response.status_code == 400
+    assert Order.objects.count() == 0
+
+def test_guest_can_view_own_order_with_payment_access_token(
+    anon_client,
+    product,
+):
+    checkout_response = post_checkout(
+        anon_client,
+        checkout_payload(product),
+    )
+    assert checkout_response.status_code == 201
+
+    reference = checkout_response.data["order"]["reference"]
+    raw_token = checkout_response.data["payment_access_token"]
+
+    response = anon_client.get(
+        f"{CUSTOMER_ORDERS_URL}{reference}/",
+        HTTP_X_ORDER_PAYMENT_TOKEN=raw_token,
+    )
+
+    assert response.status_code == 200
+    assert response.data["reference"] == reference
+    assert response.data["payment_timing"] == Order.PaymentTiming.UPFRONT
+
+
+def test_guest_cannot_view_order_without_payment_access_token(
+    anon_client,
+    product,
+):
+    checkout_response = post_checkout(
+        anon_client,
+        checkout_payload(product),
+    )
+    assert checkout_response.status_code == 201
+
+    reference = checkout_response.data["order"]["reference"]
+
+    response = anon_client.get(f"{CUSTOMER_ORDERS_URL}{reference}/")
+
+    assert response.status_code == 404
+
+
+def test_guest_cannot_view_order_with_invalid_payment_access_token(
+    anon_client,
+    product,
+):
+    checkout_response = post_checkout(
+        anon_client,
+        checkout_payload(product),
+    )
+    assert checkout_response.status_code == 201
+
+    reference = checkout_response.data["order"]["reference"]
+
+    response = anon_client.get(
+        f"{CUSTOMER_ORDERS_URL}{reference}/",
+        HTTP_X_ORDER_PAYMENT_TOKEN="invalid-token",
+    )
+
+    assert response.status_code == 404
 
 
 def test_authenticated_customer_order_is_linked_to_account(
@@ -107,10 +309,9 @@ def test_authenticated_customer_order_is_linked_to_account(
     customer_user,
     product,
 ):
-    response = customer_client.post(
-        CUSTOMER_ORDERS_URL,
+    response = post_checkout(
+        customer_client,
         checkout_payload(product),
-        format="json",
     )
 
     assert response.status_code == 201, response.data
@@ -134,10 +335,9 @@ def test_customer_cannot_override_server_calculated_prices(
     payload["status"] = Order.Status.CONFIRMED
     payload["items"][0]["unit_price"] = "0.50"
 
-    response = anon_client.post(
-        CUSTOMER_ORDERS_URL,
+    response = post_checkout(
+        anon_client,
         payload,
-        format="json",
     )
 
     assert response.status_code == 201, response.data
@@ -145,7 +345,9 @@ def test_customer_cannot_override_server_calculated_prices(
     order = Order.objects.get(reference=response.data["order"]["reference"])
 
     assert order.subtotal == product.price * 2
-    assert order.total_amount == order.subtotal
+    assert order.delivery_fee == Decimal("75.00")
+    assert order.delivery_fee_confirmed is True
+    assert order.total_amount == order.subtotal + Decimal("75.00")
     assert order.payment_status == Order.PaymentStatus.UNPAID
     assert order.status == Order.Status.PENDING_CONFIRMATION
 
@@ -157,10 +359,9 @@ def test_customer_cannot_order_inactive_product(anon_client, product):
     product.is_active = False
     product.save(update_fields=["is_active"])
 
-    response = anon_client.post(
-        CUSTOMER_ORDERS_URL,
+    response = post_checkout(
+        anon_client,
         checkout_payload(product),
-        format="json",
     )
 
     assert response.status_code == 400
@@ -175,10 +376,9 @@ def test_customer_cannot_order_product_in_inactive_category(
     category.is_active = False
     category.save(update_fields=["is_active"])
 
-    response = anon_client.post(
-        CUSTOMER_ORDERS_URL,
+    response = post_checkout(
+        anon_client,
         checkout_payload(product),
-        format="json",
     )
 
     assert response.status_code == 400
@@ -189,27 +389,79 @@ def test_customer_cannot_order_out_of_stock_product(anon_client, product):
     product.stock_quantity = 0
     product.save()
 
-    response = anon_client.post(
-        CUSTOMER_ORDERS_URL,
+    response = post_checkout(
+        anon_client,
+        checkout_payload(product),
+    )
+    assert response.status_code == 400
+    assert not Order.objects.exists()
+
+
+def test_customer_cannot_order_product_without_numerical_stock(
+    anon_client,
+    product,
+):
+    product.stock_quantity = None
+    product.save(update_fields=["stock_quantity"])
+
+    response = post_checkout(
+        anon_client,
+        checkout_payload(product),
+    )
+
+    assert response.status_code == 400
+    assert "items" in response.data
+    assert not Order.objects.exists()
+    assert not StockReservation.objects.exists()
+
+
+def test_customer_checkout_rejects_insufficient_stock(
+    anon_client,
+    product,
+):
+    product.stock_quantity = 1
+    product.save(update_fields=["stock_quantity"])
+
+    response = post_checkout(
+        anon_client,
         checkout_payload(product),
         format="json",
     )
 
     assert response.status_code == 400
+    assert "items" in response.data
     assert not Order.objects.exists()
+    assert not StockReservation.objects.exists()
+
+    product.refresh_from_db()
+    assert product.stock_quantity == 1
 
 
-def test_customer_checkout_rejects_mpesa_until_payment_integration(
+def test_customer_checkout_rejects_fractional_kes_total(
     anon_client,
     product,
 ):
-    response = anon_client.post(
-        CUSTOMER_ORDERS_URL,
+    product.price = Decimal("100.25")
+    product.save(update_fields=["price"])
+
+    response = post_checkout(
+        anon_client,
+        checkout_payload(product),
+    )
+
+    assert response.status_code == 400
+    assert "items" in response.data
+    assert not Order.objects.exists()
+    assert not StockReservation.objects.exists()
+
+
+def test_customer_checkout_rejects_cash_on_delivery(anon_client, product):
+    response = post_checkout(
+        anon_client,
         checkout_payload(
             product,
-            payment_method=Order.PaymentMethod.MPESA,
+            payment_method=Order.PaymentMethod.CASH_ON_DELIVERY,
         ),
-        format="json",
     )
 
     assert response.status_code == 400
@@ -280,3 +532,39 @@ def test_customer_cannot_view_another_customers_order(
 def test_guest_cannot_access_customer_order_history(anon_client):
     response = anon_client.get(f"{CUSTOMER_ORDERS_URL}mine/")
     assert response.status_code == 401
+
+
+@pytest.fixture
+def delivery_zone():
+    return DeliveryZone.objects.create(
+        name="Juja",
+    )
+
+
+@pytest.fixture
+def delivery_location(delivery_zone):
+    return DeliveryLocation.objects.create(
+        zone=delivery_zone,
+        name="Juja Gate C",
+        delivery_fee=Decimal("75.00"),
+    )
+
+def test_guest_can_view_order_with_payment_access_token(anon_client, product):
+    checkout_response = post_checkout(
+        anon_client,
+        checkout_payload(product),
+    )
+
+    assert checkout_response.status_code == 201
+
+    reference = checkout_response.data["order"]["reference"]
+    token = checkout_response.data["payment_access_token"]
+
+    response = anon_client.get(
+        f"{CUSTOMER_ORDERS_URL}{reference}/",
+        HTTP_X_ORDER_PAYMENT_TOKEN=token,
+    )
+
+    assert response.status_code == 200
+    assert response.data["reference"] == reference
+    assert response.data["payment_timing"] == Order.PaymentTiming.UPFRONT
