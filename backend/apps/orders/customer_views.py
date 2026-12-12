@@ -13,9 +13,10 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from rest_framework.exceptions import NotFound
+from rest_framework.exceptions import AuthenticationFailed, NotFound
 
 from apps.orders.payment_views import can_access_order
+from apps.accounts.phone_otp import get_active_phone_session
 
 from apps.core.permissions import IsCustomerUser
 from apps.orders.customer_serializers import (
@@ -175,6 +176,61 @@ class CustomerOrderListView(generics.ListAPIView):
             .annotate(item_count=Count("items", distinct=True))
             .order_by("-created_at", "-id")
         )
+
+
+class PhoneSessionRequiredMixin:
+    """Authenticate customer order-history requests with an OTP session."""
+
+    def initial(self, request, *args, **kwargs):
+        super().initial(request, *args, **kwargs)
+
+        raw_token = request.headers.get(
+            "X-Customer-Phone-Session",
+            "",
+        ).strip()
+
+        self.phone_session = get_active_phone_session(raw_token)
+
+        if self.phone_session is None:
+            raise AuthenticationFailed(
+                "A valid customer phone session is required."
+            )
+
+
+class PhoneSessionCustomerOrderListView(
+    PhoneSessionRequiredMixin,
+    generics.ListAPIView,
+):
+    permission_classes = [AllowAny]
+    serializer_class = CustomerOrderListSerializer
+
+    def get_queryset(self):
+        return (
+            Order.objects.filter(
+                customer_phone_normalized=self.phone_session.phone_number,
+                customer_email__iexact=self.phone_session.email,
+            )
+            .annotate(item_count=Count("items", distinct=True))
+            .order_by("-created_at", "-id")
+        )
+
+
+class PhoneSessionCustomerOrderDetailView(
+    PhoneSessionRequiredMixin,
+    APIView,
+):
+    permission_classes = [AllowAny]
+
+    def get(self, request, reference):
+        order = get_object_or_404(
+            Order.objects.prefetch_related("items", "delivery_events"),
+            reference=reference,
+            customer_phone_normalized=self.phone_session.phone_number,
+            customer_email__iexact=self.phone_session.email,
+        )
+
+        return Response(CustomerOrderDetailSerializer(order).data)
+
 
 class CustomerOrderDetailView(APIView):
     permission_classes = [AllowAny]

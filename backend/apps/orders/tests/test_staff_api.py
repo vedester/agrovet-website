@@ -7,7 +7,7 @@ from rest_framework.test import APIClient
 
 from apps.catalog.tests.helpers import make_product
 from apps.inventory.models import InventoryMovement, StockReservation
-from apps.orders.models import Order, OrderItem, OrderStatusHistory, Payment
+from apps.orders.models import Order, OrderDeliveryEvent, OrderItem, OrderStatusHistory, Payment
 
 
 pytestmark = pytest.mark.django_db
@@ -209,6 +209,104 @@ def test_staff_can_view_order_details(
     assert history_entry["from_status_label"] == "Order placed"
     assert history_entry["to_status"] == Order.Status.PENDING_CONFIRMATION
     assert history_entry["to_status_label"] == "Pending confirmation"
+
+
+
+def test_staff_can_update_delivery_eta_and_record_event(
+    staff_client, staff_user, customer, product
+):
+    order, _ = make_order(customer, product)
+    start = timezone.localdate() + timedelta(days=3)
+    end = timezone.localdate() + timedelta(days=4)
+
+    response = staff_client.patch(
+        f"{ORDERS_URL}{order.id}/delivery/",
+        {
+            "delivery_speed": Order.DeliverySpeed.STANDARD,
+            "estimated_delivery_start": start.isoformat(),
+            "estimated_delivery_end": end.isoformat(),
+        },
+        format="json",
+    )
+
+    assert response.status_code == 200, response.data
+
+    order.refresh_from_db()
+    event = OrderDeliveryEvent.objects.get(order=order)
+
+    assert order.delivery_speed == Order.DeliverySpeed.STANDARD
+    assert order.estimated_delivery_start == start
+    assert order.estimated_delivery_end == end
+    assert event.event_type == OrderDeliveryEvent.EventType.ETA_UPDATED
+    assert event.actor == staff_user
+    assert event.estimated_delivery_start == start
+    assert event.estimated_delivery_end == end
+    assert response.data["order"]["delivery_events"][0]["event_type"] == (
+        OrderDeliveryEvent.EventType.ETA_UPDATED
+    )
+
+
+def test_staff_cannot_set_eta_end_before_start(
+    staff_client, customer, product
+):
+    order, _ = make_order(customer, product)
+    start = timezone.localdate() + timedelta(days=4)
+    end = timezone.localdate() + timedelta(days=3)
+
+    response = staff_client.patch(
+        f"{ORDERS_URL}{order.id}/delivery/",
+        {
+            "delivery_speed": Order.DeliverySpeed.EXPRESS,
+            "estimated_delivery_start": start.isoformat(),
+            "estimated_delivery_end": end.isoformat(),
+        },
+        format="json",
+    )
+
+    assert response.status_code == 400
+    order.refresh_from_db()
+    assert order.delivery_speed == ""
+    assert order.estimated_delivery_start is None
+    assert order.estimated_delivery_end is None
+    assert not OrderDeliveryEvent.objects.filter(order=order).exists()
+
+
+def test_staff_cannot_record_dispatch_before_order_is_processing(
+    staff_client, customer, product
+):
+    order, _ = make_order(customer, product)
+
+    response = staff_client.post(
+        f"{ORDERS_URL}{order.id}/delivery/events/",
+        {
+            "event_type": OrderDeliveryEvent.EventType.DISPATCHED,
+            "message": "Your order has been dispatched.",
+        },
+        format="json",
+    )
+
+    assert response.status_code == 400
+    assert not OrderDeliveryEvent.objects.filter(order=order).exists()
+
+
+def test_staff_cannot_record_collection_milestone_for_delivery_order(
+    staff_client, customer, product
+):
+    order, _ = make_order(customer, product)
+    order.status = Order.Status.PROCESSING
+    order.save(update_fields=["status"])
+
+    response = staff_client.post(
+        f"{ORDERS_URL}{order.id}/delivery/events/",
+        {
+            "event_type": OrderDeliveryEvent.EventType.READY_FOR_COLLECTION,
+            "message": "Your order is ready for collection.",
+        },
+        format="json",
+    )
+
+    assert response.status_code == 400
+    assert not OrderDeliveryEvent.objects.filter(order=order).exists()
 
 
 def test_order_detail_returns_404_for_unknown_order(staff_client):

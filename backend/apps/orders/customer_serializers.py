@@ -4,10 +4,17 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from rest_framework import serializers
 
+from apps.orders.mpesa import normalize_phone_number
+
 from apps.website.models import DeliveryLocation
 
 from apps.catalog.queries import public_products
-from apps.orders.models import Order, OrderItem, OrderStatusHistory
+from apps.orders.models import (
+    Order,
+    OrderDeliveryEvent,
+    OrderItem,
+    OrderStatusHistory,
+)
 from apps.inventory.services import reserve_order_stock
 
 
@@ -19,10 +26,7 @@ class CustomerOrderItemInputSerializer(serializers.Serializer):
 
 class CustomerOrderCreateSerializer(serializers.Serializer):
     customer_name = serializers.CharField(max_length=200, trim_whitespace=True)
-    customer_email = serializers.EmailField(
-        required=False,
-        allow_blank=True,
-    )
+    customer_email = serializers.EmailField(max_length=254)
     customer_phone = serializers.CharField(max_length=30, trim_whitespace=True)
 
     fulfilment_method = serializers.ChoiceField(
@@ -58,9 +62,20 @@ class CustomerOrderCreateSerializer(serializers.Serializer):
             raise serializers.ValidationError("Customer name is required.")
         return value.strip()
 
+    def validate_customer_email(self, value):
+        return value.strip().lower()
+
     def validate_customer_phone(self, value):
         if not value.strip():
             raise serializers.ValidationError("Customer phone number is required.")
+
+        from apps.orders.mpesa import normalize_phone_number
+
+        try:
+            normalize_phone_number(value)
+        except ValueError as exc:
+            raise serializers.ValidationError(str(exc))
+
         return value.strip()
 
     def validate_payment_method(self, value):
@@ -304,8 +319,11 @@ class CustomerOrderCreateSerializer(serializers.Serializer):
             payment_access_token_hash=payment_access_token_hash,
             customer=user if user.is_authenticated else None,
             customer_name=validated_data["customer_name"],
-            customer_email=validated_data.get("customer_email", ""),
+            customer_email=validated_data["customer_email"],
             customer_phone=validated_data["customer_phone"],
+            customer_phone_normalized=normalize_phone_number(
+                validated_data["customer_phone"]
+            ),
             fulfilment_method=fulfilment_method,
             delivery_location=delivery_location,
             delivery_zone_name=delivery_zone_name,
@@ -340,9 +358,8 @@ class CustomerOrderCreateSerializer(serializers.Serializer):
             for item in items_data
         ])
 
-        # Reserve stock before checkout succeeds. This runs inside the
-        # checkout transaction, so a reservation failure rolls back the
-        # order and its items as well.
+        # Reserve stock within the checkout transaction. If reservation
+        # fails, the order and its items are rolled back as well.
         try:
             reserve_order_stock(
                 order_id=order.id,
@@ -363,188 +380,28 @@ class CustomerOrderCreateSerializer(serializers.Serializer):
 
         return order
 
+        # Reserve stock within the checkout transaction. If reservation
+        # fails, the order and its items are rolled back as well.
+        try:
+            reserve_order_stock(
+                order_id=order.id,
+                actor=user if user.is_authenticated else None,
+            )
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError({
+                "items": exc.messages,
+            }) from exc
 
+        OrderStatusHistory.objects.create(
+            order=order,
+            from_status="",
+            to_status=Order.Status.PENDING_CONFIRMATION,
+            actor=user if user.is_authenticated else None,
+            note="Order placed by customer.",
+        )
 
-# class CustomerOrderCreateSerializer(serializers.Serializer):
-#     customer_name = serializers.CharField(max_length=200, trim_whitespace=True)
-#     customer_email = serializers.EmailField(
-#         required=False,
-#         allow_blank=True,
-#     )
-#     customer_phone = serializers.CharField(max_length=30, trim_whitespace=True)
-#     delivery_address = serializers.CharField(
-#         trim_whitespace=True,
-#         max_length=2000,
-#     )
-#     delivery_instructions = serializers.CharField(
-#         required=False,
-#         allow_blank=True,
-#         max_length=2000,
-#     )
-#     payment_method = serializers.ChoiceField(
-#         choices=Order.PaymentMethod.choices,
-#     )
-#     items = CustomerOrderItemInputSerializer(many=True, allow_empty=False)
+        return order
 
-#     def validate_customer_name(self, value):
-#         if not value.strip():
-#             raise serializers.ValidationError("Customer name is required.")
-#         return value.strip()
-
-#     def validate_customer_phone(self, value):
-#         if not value.strip():
-#             raise serializers.ValidationError("Customer phone number is required.")
-#         return value.strip()
-
-#     def validate_delivery_address(self, value):
-#         if not value.strip():
-#             raise serializers.ValidationError("Delivery address is required.")
-#         return value.strip()
-
-#     def validate_payment_method(self, value):
-#         if value != Order.PaymentMethod.CASH_ON_DELIVERY:
-#             raise serializers.ValidationError(
-#                 "M-Pesa payments are not available yet. "
-#                 "Please select Cash on Delivery."
-#             )
-#         return value
-
-#     def validate_items(self, items):
-#         product_ids = [item["product_id"] for item in items]
-
-#         if len(product_ids) != len(set(product_ids)):
-#             raise serializers.ValidationError(
-#                 "A product may only appear once. "
-#                 "Update its quantity instead of adding duplicate lines."
-#             )
-
-#         return items
-
-#     def validate(self, attrs):
-#         request = self.context.get("request")
-
-#         if (
-#             request
-#             and request.user.is_authenticated
-#             and (
-#                 request.user.is_staff
-#                 or request.user.is_superuser
-#                 or not request.user.is_active
-#             )
-#         ):
-#             raise serializers.ValidationError(
-#                 "Staff accounts cannot place customer orders."
-#             )
-
-#         return attrs
-
-#     @transaction.atomic
-#     def create(self, validated_data):
-#         request = self.context["request"]
-#         user = request.user
-
-#         items_data = validated_data.pop("items")
-#         product_ids = [item["product_id"] for item in items_data]
-
-#         # Lock and retrieve only products currently visible in the storefront.
-#         products = list(
-#             public_products()
-#             .select_for_update(of=("self",))
-#             .select_related("category", "category__parent")
-#             .filter(id__in=product_ids)
-#         )
-#         products_by_id = {product.id: product for product in products}
-
-#         unavailable_ids = [
-#             product_id
-#             for product_id in product_ids
-#             if product_id not in products_by_id
-#         ]
-
-#         if unavailable_ids:
-#             raise serializers.ValidationError({
-#                 "items": (
-#                     "One or more selected products are unavailable. "
-#                     "Refresh the catalogue and try again."
-#                 )
-#             })
-
-#         out_of_stock = [
-#             products_by_id[item["product_id"]].name
-#             for item in items_data
-#             if not products_by_id[item["product_id"]].is_in_stock
-#         ]
-
-#         if out_of_stock:
-#             raise serializers.ValidationError({
-#                 "items": (
-#                     "The following products are currently unavailable: "
-#                     + ", ".join(out_of_stock)
-#                 )
-#             })
-
-#         subtotal = sum(
-#             (
-#                 products_by_id[item["product_id"]].price * item["quantity"]
-#                 for item in items_data
-#             ),
-#             start=0,
-#         )
-
-#         payment_access_token = secrets.token_urlsafe(32)
-#         payment_access_token_hash = hashlib.sha256(
-#             payment_access_token.encode("utf-8")
-#         ).hexdigest()
-
-#         order = Order.objects.create(
-#             payment_access_token_hash=payment_access_token_hash,
-#             customer=user if user.is_authenticated else None,
-#             customer_name=validated_data["customer_name"],
-#             customer_email=validated_data.get("customer_email", ""),
-#             customer_phone=validated_data["customer_phone"],
-#             delivery_address=validated_data["delivery_address"],
-#             delivery_instructions=validated_data.get(
-#                 "delivery_instructions",
-#                 "",
-#             ),
-#             payment_method=validated_data["payment_method"],
-#             payment_status=Order.PaymentStatus.UNPAID,
-#             status=Order.Status.PENDING_CONFIRMATION,
-#             subtotal=subtotal,
-#             delivery_fee=0,
-#             delivery_fee_confirmed=False,
-#             total_amount=subtotal,
-#         )
-
-#         OrderItem.objects.bulk_create([
-#             OrderItem(
-#                 order=order,
-#                 product=products_by_id[item["product_id"]],
-#                 product_name=products_by_id[item["product_id"]].name,
-#                 sku=products_by_id[item["product_id"]].sku,
-#                 pack_size=products_by_id[item["product_id"]].pack_size,
-#                 quantity=item["quantity"],
-#                 unit_price=products_by_id[item["product_id"]].price,
-#                 stock_tracked=(
-#                     products_by_id[item["product_id"]].stock_quantity is not None
-#                 ),
-#             )
-#             for item in items_data
-#         ])
-
-#         OrderStatusHistory.objects.create(
-#             order=order,
-#             from_status="",
-#             to_status=Order.Status.PENDING_CONFIRMATION,
-#             actor=user if user.is_authenticated else None,
-#             note="Order placed by customer.",
-#         )
-
-#         # The raw token is passed only to the server-side checkout proxy.
-#         # It is not stored on the model or included in order serializers.
-#         order._payment_access_token = payment_access_token
-
-#         return order
 
 
 class CustomerOrderItemSerializer(serializers.ModelSerializer):
@@ -601,6 +458,27 @@ class CustomerOrderListSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
+
+
+class CustomerOrderDeliveryEventSerializer(serializers.ModelSerializer):
+    event_type_label = serializers.CharField(
+        source="get_event_type_display",
+        read_only=True,
+    )
+
+    class Meta:
+        model = OrderDeliveryEvent
+        fields = (
+            "event_type",
+            "event_type_label",
+            "message",
+            "estimated_delivery_start",
+            "estimated_delivery_end",
+            "created_at",
+        )
+        read_only_fields = fields
+
+
 class CustomerOrderDetailSerializer(serializers.ModelSerializer):
     status_label = serializers.CharField(
         source="get_status_display",
@@ -615,6 +493,17 @@ class CustomerOrderDetailSerializer(serializers.ModelSerializer):
         read_only=True,
     )
     items = CustomerOrderItemSerializer(many=True, read_only=True)
+    delivery_events = CustomerOrderDeliveryEventSerializer(
+        many=True,
+        read_only=True,
+    )
+    delivery_speed_label = serializers.SerializerMethodField()
+
+    def get_delivery_speed_label(self, obj):
+        return dict(Order.DeliverySpeed.choices).get(
+            obj.delivery_speed,
+            "",
+        )
 
     class Meta:
         model = Order
@@ -635,6 +524,11 @@ class CustomerOrderDetailSerializer(serializers.ModelSerializer):
             "subtotal",
             "delivery_fee",
             "delivery_fee_confirmed",
+            "delivery_speed",
+            "delivery_speed_label",
+            "estimated_delivery_start",
+            "estimated_delivery_end",
+            "delivery_events",
             "total_amount",
             "items",
             "created_at",

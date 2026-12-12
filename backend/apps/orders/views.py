@@ -1,6 +1,7 @@
 
 from datetime import timedelta
 
+from django.db import transaction
 from django.db.models import Count, Q
 from django.utils import timezone
 from django.shortcuts import get_object_or_404
@@ -11,9 +12,11 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.core.permissions import IsStaffUser
-from apps.orders.models import Order
+from apps.orders.models import Order, OrderDeliveryEvent
 from apps.orders.serializers import (
     OrderStatusTransitionSerializer,
+    StaffOrderDeliveryEventCreateSerializer,
+    StaffOrderDeliveryUpdateSerializer,
     StaffOrderDetailSerializer,
     StaffOrderListSerializer,
 )
@@ -91,8 +94,110 @@ class StaffOrderDetailView(generics.RetrieveAPIView):
             "items",
             "status_history__actor",
             "payments",
+            "delivery_events__actor",
         )
     )
+
+
+class StaffOrderDeliveryUpdateView(APIView):
+    permission_classes = [IsStaffUser]
+
+    def patch(self, request, pk):
+        with transaction.atomic():
+            order = get_object_or_404(
+                Order.objects.select_for_update(),
+                pk=pk,
+            )
+
+            serializer = StaffOrderDeliveryUpdateSerializer(
+                data=request.data,
+                context={"order": order},
+            )
+            serializer.is_valid(raise_exception=True)
+
+            changes = {
+                field: value
+                for field, value in serializer.validated_data.items()
+                if getattr(order, field) != value
+            }
+
+            if changes:
+                for field, value in changes.items():
+                    setattr(order, field, value)
+
+                order.save(update_fields=list(changes.keys()) + ["updated_at"])
+
+                OrderDeliveryEvent.objects.create(
+                    order=order,
+                    event_type=OrderDeliveryEvent.EventType.ETA_UPDATED,
+                    message="Your estimated arrival has been updated.",
+                    estimated_delivery_start=order.estimated_delivery_start,
+                    estimated_delivery_end=order.estimated_delivery_end,
+                    actor=request.user,
+                )
+
+            updated_order = (
+                Order.objects.select_related("customer", "confirmed_by")
+                .prefetch_related(
+                    "items",
+                    "status_history__actor",
+                    "payments",
+                    "delivery_events__actor",
+                )
+                .get(pk=order.pk)
+            )
+
+        return Response({
+            "detail": "Delivery details updated successfully.",
+            "order": StaffOrderDetailSerializer(
+                updated_order,
+                context={"request": request},
+            ).data,
+        })
+
+
+class StaffOrderDeliveryEventCreateView(APIView):
+    permission_classes = [IsStaffUser]
+
+    def post(self, request, pk):
+        with transaction.atomic():
+            order = get_object_or_404(
+                Order.objects.select_for_update(),
+                pk=pk,
+            )
+
+            serializer = StaffOrderDeliveryEventCreateSerializer(
+                data=request.data,
+                context={"order": order},
+            )
+            serializer.is_valid(raise_exception=True)
+
+            OrderDeliveryEvent.objects.create(
+                order=order,
+                actor=request.user,
+                **serializer.validated_data,
+                estimated_delivery_start=order.estimated_delivery_start,
+                estimated_delivery_end=order.estimated_delivery_end,
+            )
+
+            updated_order = (
+                Order.objects.select_related("customer", "confirmed_by")
+                .prefetch_related(
+                    "items",
+                    "status_history__actor",
+                    "payments",
+                    "delivery_events__actor",
+                )
+                .get(pk=order.pk)
+            )
+
+        return Response({
+            "detail": "Delivery milestone recorded successfully.",
+            "order": StaffOrderDetailSerializer(
+                updated_order,
+                context={"request": request},
+            ).data,
+        }, status=status.HTTP_201_CREATED)
 
 
 class StaffOrderTransitionView(APIView):
@@ -132,6 +237,7 @@ class StaffOrderTransitionView(APIView):
                 "items",
                 "status_history__actor",
                 "payments",
+                "delivery_events__actor",
             )
             .get(pk=updated_order.pk)
         )

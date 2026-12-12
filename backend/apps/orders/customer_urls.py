@@ -5,6 +5,8 @@ from apps.orders.customer_views import (
     CustomerOrderCreateView,
     CustomerOrderDetailView,
     CustomerOrderListView,
+    PhoneSessionCustomerOrderListView,
+    PhoneSessionCustomerOrderDetailView,
 )
 
 from apps.orders.payment_views import (
@@ -30,6 +32,16 @@ urlpatterns = [
         "",
         CustomerOrderCreateView.as_view(),
         name="customer-order-create",
+    ),
+    path(
+        "customer/phone/mine/",
+        PhoneSessionCustomerOrderListView.as_view(),
+        name="phone-customer-order-list",
+    ),
+    path(
+        "customer/phone/<str:reference>/",
+        PhoneSessionCustomerOrderDetailView.as_view(),
+        name="phone-customer-order-detail",
     ),
     path(
         "mine/",

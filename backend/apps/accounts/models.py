@@ -44,3 +44,51 @@ class User(AbstractUser):
         return self.email
 
 
+class PhoneOTPChallenge(models.Model):
+    """Short-lived, single-use OTP challenge for customer order access."""
+
+    phone_number = models.CharField(max_length=12, db_index=True)
+    email = models.EmailField(max_length=254, blank=True, default="")
+    code_hash = models.CharField(max_length=64)
+    expires_at = models.DateTimeField()
+    attempts = models.PositiveSmallIntegerField(default=0)
+    consumed_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [
+            models.Index(
+                fields=["phone_number", "created_at"],
+                name="phone_otp_phone_created_idx",
+            ),
+        ]
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"OTP challenge for {self.phone_number}"
+
+
+class CustomerPhoneSession(models.Model):
+    """Revocable, time-limited session for customer order access."""
+
+    phone_number = models.CharField(max_length=12, db_index=True)
+    email = models.EmailField(max_length=254, blank=True, default="")
+    token_hash = models.CharField(max_length=64, unique=True)
+    expires_at = models.DateTimeField()
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    last_used_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [
+            models.Index(
+                fields=["phone_number", "expires_at"],
+                name="phone_session_phone_exp_idx",
+            ),
+        ]
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"Customer phone session for {self.phone_number}"
+
+

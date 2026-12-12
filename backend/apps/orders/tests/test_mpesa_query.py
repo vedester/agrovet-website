@@ -154,6 +154,7 @@ def test_query_stk_push_handles_safaricom_rejection(
     response = Mock()
     response.status_code = 400
     response.ok = False
+    response.text = "Safaricom rejected the request."
 
     monkeypatch.setattr(
         "apps.orders.mpesa.requests.post",

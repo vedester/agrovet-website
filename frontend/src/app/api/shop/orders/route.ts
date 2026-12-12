@@ -7,13 +7,7 @@ import { getBackendOrigin } from "@/config/backend";
 const orderSchema = z
   .object({
     customer_name: z.string().trim().min(1).max(200),
-    customer_email: z
-      .string()
-      .trim()
-      .max(254)
-      .email()
-      .or(z.literal(""))
-      .optional(),
+    customer_email: z.string().trim().min(1).max(254).email(),
     customer_phone: z.string().trim().min(1).max(30),
 
     fulfilment_method: z.enum(["delivery", "collection"]),

@@ -247,6 +247,11 @@ export default function CheckoutPage() {
 
     if (submitting || items.length === 0) return;
 
+    if (!customerEmail.trim()) {
+      setError("Please enter your email address.");
+      return;
+    }
+
     if (fulfilmentMethod === "delivery") {
       if (!selectedDeliveryLocation) {
         setError("Please select an available delivery location.");
@@ -426,12 +431,13 @@ export default function CheckoutPage() {
 
                 <label className="block">
                   <span className="text-sm font-semibold text-brand-900">
-                    Email address
+                    Email address *
                   </span>
                   <input
                     type="email"
                     maxLength={254}
                     autoComplete="email"
+                    required
                     value={customerEmail}
                     onChange={(event) => setCustomerEmail(event.target.value)}
                     className="mt-2 min-h-12 w-full rounded-xl border border-line bg-white px-4 py-3 text-sm text-brand-900 outline-none transition focus:border-brand-500 focus:ring-2 focus:ring-brand-100"

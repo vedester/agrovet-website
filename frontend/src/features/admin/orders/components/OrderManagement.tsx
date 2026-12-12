@@ -6,6 +6,8 @@ import type { FormEvent } from "react";
 
 import type {
   AdminOrderDetail,
+  AdminOrderDeliveryEventInput,
+  AdminOrderDeliveryUpdateInput,
   AdminOrderListItem,
   AdminOrderPage,
   AdminOrderStatus,
@@ -357,6 +359,11 @@ function OrderDetailPanel({
   transitionLoading,
   onPaymentAction,
   onRefreshOrder,
+  onUpdateDelivery,
+  onCreateDeliveryEvent,
+  deliveryUpdateLoading,
+  deliveryEventLoading,
+  deliveryActionMessage,
   paymentActionLoading,
   paymentActionNeedsRefresh,
   paymentActionMessage,
@@ -369,6 +376,11 @@ function OrderDetailPanel({
   transitionLoading: boolean;
   onPaymentAction: (action: "request" | "reconcile") => void;
   onRefreshOrder: () => void;
+  onUpdateDelivery: (input: AdminOrderDeliveryUpdateInput) => Promise<boolean>;
+  onCreateDeliveryEvent: (input: AdminOrderDeliveryEventInput) => Promise<boolean>;
+  deliveryUpdateLoading: boolean;
+  deliveryEventLoading: boolean;
+  deliveryActionMessage: string;
   paymentActionLoading: boolean;
   paymentActionNeedsRefresh: boolean;
   paymentActionMessage: string;
@@ -378,6 +390,18 @@ function OrderDetailPanel({
   const [deliveryFee, setDeliveryFee] = useState(order?.delivery_fee ?? "0.00");
   const [actionError, setActionError] = useState("");
   const [selectedTransitionValue, setSelectedTransitionValue] = useState("");
+  const [deliverySpeed, setDeliverySpeed] = useState<
+    "standard" | "express" | ""
+  >(order?.delivery_speed ?? "");
+  const [estimatedStart, setEstimatedStart] = useState(
+    order?.estimated_delivery_start ?? "",
+  );
+  const [estimatedEnd, setEstimatedEnd] = useState(
+    order?.estimated_delivery_end ?? "",
+  );
+  const [deliveryEventType, setDeliveryEventType] =
+    useState<AdminOrderDeliveryEventInput["event_type"]>("preparing");
+  const [deliveryEventMessage, setDeliveryEventMessage] = useState("");
 
   const requiresDeliveryPayment =
     order?.payment_method === "mpesa" &&
@@ -401,6 +425,100 @@ function OrderDetailPanel({
 
   const manualItems =
     order?.items.filter((item) => !item.stock_tracked) ?? [];
+
+  const isClosedOrder =
+    !order ||
+    ["delivered", "completed", "cancelled", "rejected"].includes(order.status);
+
+  const deliveryMilestones: {
+    value: AdminOrderDeliveryEventInput["event_type"];
+    label: string;
+  }[] = order
+    ? order.fulfilment_method === "delivery"
+      ? [
+          ...(["confirmed", "processing"].includes(order.status)
+            ? [{ value: "preparing" as const, label: "Preparing order" }]
+            : []),
+          ...(["processing", "out_for_delivery"].includes(order.status)
+            ? [{ value: "dispatched" as const, label: "Dispatched" }]
+            : []),
+          ...(order.status === "out_for_delivery"
+            ? [{ value: "arrived_at_destination" as const, label: "Arrived at destination" }]
+            : []),
+          ...(["delivered", "completed"].includes(order.status)
+            ? [{ value: "delivered" as const, label: "Delivered" }]
+            : []),
+        ]
+      : [
+          ...(["confirmed", "processing"].includes(order.status)
+            ? [
+                { value: "preparing" as const, label: "Preparing order" },
+                { value: "ready_for_collection" as const, label: "Ready for collection" },
+              ]
+            : []),
+          ...(["delivered", "completed"].includes(order.status)
+            ? [{ value: "collected" as const, label: "Collected" }]
+            : []),
+        ]
+    : [];
+
+  const selectedDeliveryEventType = deliveryMilestones.some(
+    (item) => item.value === deliveryEventType,
+  )
+    ? deliveryEventType
+    : (deliveryMilestones[0]?.value ?? "preparing");
+
+  async function handleDeliveryUpdate(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+
+    if (!order || isClosedOrder) return;
+
+    if (
+      estimatedStart &&
+      estimatedEnd &&
+      estimatedEnd < estimatedStart
+    ) {
+      setActionError("The estimated end date cannot be before the start date.");
+      return;
+    }
+
+    setActionError("");
+
+    const saved = await onUpdateDelivery({
+      delivery_speed:
+        order.fulfilment_method === "delivery" ? deliverySpeed : "",
+      estimated_delivery_start: estimatedStart || null,
+      estimated_delivery_end: estimatedEnd || null,
+    });
+
+    if (saved) {
+      setActionError("");
+    }
+  }
+
+  async function handleDeliveryEvent(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+
+    if (
+      !order ||
+      deliveryMilestones.length === 0 ||
+      !deliveryEventMessage.trim()
+    ) {
+      return;
+    }
+
+    setActionError("");
+
+    const saved = await onCreateDeliveryEvent({
+      event_type: selectedDeliveryEventType,
+      message: deliveryEventMessage.trim(),
+    });
+
+    if (saved) {
+      setDeliveryEventMessage("");
+      setActionError("");
+    }
+  }
 
   function handleTransition(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -574,6 +692,219 @@ function OrderDetailPanel({
                     </p>
                   )}
                 </dl>
+              </section>
+
+              <section className="space-y-4">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    Delivery management
+                  </h3>
+                  <p className="mt-1 text-xs leading-5 text-slate-500">
+                    Set the customer&apos;s estimated arrival and record progress updates visible in their order timeline.
+                  </p>
+                </div>
+
+                {!isClosedOrder ? (
+                  <form
+                    onSubmit={handleDeliveryUpdate}
+                    className="space-y-3 rounded-xl border border-slate-200 p-4"
+                  >
+                    <div>
+                      <p className="text-xs font-semibold text-slate-800">
+                        Estimated delivery
+                      </p>
+                      <p className="mt-1 text-[11px] leading-5 text-slate-500">
+                        Changes are recorded in the customer&apos;s delivery timeline.
+                      </p>
+                    </div>
+
+                    {order.fulfilment_method === "delivery" && (
+                      <label className="block">
+                        <span className="mb-1.5 block text-xs font-semibold text-slate-700">
+                          Delivery speed
+                        </span>
+                        <select
+                          required
+                          value={deliverySpeed}
+                          onChange={(event) =>
+                            setDeliverySpeed(
+                              event.target.value as "standard" | "express" | "",
+                            )
+                          }
+                          className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm text-slate-800 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/10"
+                        >
+                          <option value="">Select delivery speed</option>
+                          <option value="standard">Standard</option>
+                          <option value="express">Express</option>
+                        </select>
+                      </label>
+                    )}
+
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <label className="block">
+                        <span className="mb-1.5 block text-xs font-semibold text-slate-700">
+                          Estimated arrival from
+                        </span>
+                        <input
+                          type="date"
+                          value={estimatedStart}
+                          onChange={(event) => setEstimatedStart(event.target.value)}
+                          className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm text-slate-800 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/10"
+                        />
+                      </label>
+
+                      <label className="block">
+                        <span className="mb-1.5 block text-xs font-semibold text-slate-700">
+                          Estimated arrival by
+                        </span>
+                        <input
+                          type="date"
+                          value={estimatedEnd}
+                          min={estimatedStart || undefined}
+                          onChange={(event) => setEstimatedEnd(event.target.value)}
+                          className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm text-slate-800 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/10"
+                        />
+                      </label>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={
+                        deliveryUpdateLoading ||
+                        transitionLoading ||
+                        paymentActionLoading ||
+                        paymentActionNeedsRefresh ||
+                        (order.fulfilment_method === "delivery" && !deliverySpeed)
+                      }
+                      className="inline-flex w-full items-center justify-center rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {deliveryUpdateLoading ? "Saving estimate..." : "Save delivery estimate"}
+                    </button>
+                  </form>
+                ) : (
+                  <p className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs leading-5 text-slate-500">
+                    This order is closed. Its delivery estimate and recorded updates remain available for reference.
+                  </p>
+                )}
+
+                {deliveryMilestones.length > 0 && (
+                  <form
+                    onSubmit={handleDeliveryEvent}
+                    className="space-y-3 rounded-xl border border-slate-200 p-4"
+                  >
+                    <div>
+                      <p className="text-xs font-semibold text-slate-800">
+                        Record delivery progress
+                      </p>
+                      <p className="mt-1 text-[11px] leading-5 text-slate-500">
+                        Write a clear update for the customer. This message will appear in their order timeline.
+                      </p>
+                    </div>
+
+                    <label className="block">
+                      <span className="mb-1.5 block text-xs font-semibold text-slate-700">
+                        Milestone
+                      </span>
+                      <select
+                        value={selectedDeliveryEventType}
+                        onChange={(event) =>
+                          setDeliveryEventType(
+                            event.target.value as AdminOrderDeliveryEventInput["event_type"],
+                          )
+                        }
+                        className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm text-slate-800 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/10"
+                      >
+                        {deliveryMilestones.map((milestone) => (
+                          <option key={milestone.value} value={milestone.value}>
+                            {milestone.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <label className="block">
+                      <span className="mb-1.5 block text-xs font-semibold text-slate-700">
+                        Customer message
+                      </span>
+                      <textarea
+                        value={deliveryEventMessage}
+                        onChange={(event) => setDeliveryEventMessage(event.target.value)}
+                        rows={3}
+                        minLength={1}
+                        maxLength={1000}
+                        required
+                        placeholder="e.g. Your order has been packed and is being prepared for dispatch."
+                        className="w-full resize-y rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm text-slate-800 outline-none placeholder:text-slate-400 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/10"
+                      />
+                      <span className="mt-1 block text-right text-[10px] text-slate-400">
+                        {deliveryEventMessage.length}/1000
+                      </span>
+                    </label>
+
+                    <button
+                      type="submit"
+                      disabled={
+                        deliveryEventLoading ||
+                        !deliveryEventMessage.trim() ||
+                        transitionLoading ||
+                        paymentActionLoading ||
+                        paymentActionNeedsRefresh
+                      }
+                      className="inline-flex w-full items-center justify-center rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-sm font-semibold text-emerald-800 transition hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {deliveryEventLoading ? "Recording update..." : "Record customer update"}
+                    </button>
+                  </form>
+                )}
+
+                {deliveryActionMessage && (
+                  <p role="status" className="text-xs leading-5 text-slate-600">
+                    {deliveryActionMessage}
+                  </p>
+                )}
+
+                <div className="rounded-xl border border-slate-200 p-4">
+                  <div className="flex items-center justify-between gap-3">
+                    <p className="text-xs font-semibold text-slate-800">
+                      Customer delivery timeline
+                    </p>
+                    <span className="text-[11px] text-slate-400">
+                      {order.delivery_events.length} updates
+                    </span>
+                  </div>
+
+                  {order.delivery_events.length === 0 ? (
+                    <p className="mt-3 text-xs leading-5 text-slate-500">
+                      No delivery updates have been recorded yet.
+                    </p>
+                  ) : (
+                    <ol className="mt-4 space-y-4">
+                      {[...order.delivery_events].reverse().map((entry) => (
+                        <li key={entry.id} className="border-l-2 border-emerald-200 pl-3">
+                          <p className="text-xs font-semibold text-slate-800">
+                            {entry.event_type_label}
+                          </p>
+                          <p className="mt-1 whitespace-pre-wrap text-xs leading-5 text-slate-600">
+                            {entry.message}
+                          </p>
+                          {(entry.estimated_delivery_start || entry.estimated_delivery_end) && (
+                            <p className="mt-1 text-[11px] text-emerald-800">
+                              Estimated arrival: {entry.estimated_delivery_start || "—"}
+                              {entry.estimated_delivery_end &&
+                                entry.estimated_delivery_end !== entry.estimated_delivery_start
+                                ? ` to ${entry.estimated_delivery_end}`
+                                : ""}
+                            </p>
+                          )}
+                          <p className="mt-1 text-[10px] text-slate-400">
+                            {formatDate(entry.created_at)}
+                            {entry.actor_email ? ` · ${entry.actor_email}` : ""}
+                          </p>
+                        </li>
+                      ))}
+                    </ol>
+                  )}
+                </div>
               </section>
 
               <section>
@@ -1209,6 +1540,9 @@ export default function OrderManagement() {
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState("");
   const [transitionLoading, setTransitionLoading] = useState(false);
+  const [deliveryUpdateLoading, setDeliveryUpdateLoading] = useState(false);
+  const [deliveryEventLoading, setDeliveryEventLoading] = useState(false);
+  const [deliveryActionMessage, setDeliveryActionMessage] = useState("");
   const [paymentActionLoading, setPaymentActionLoading] = useState(false);
   const [paymentActionNeedsRefresh, setPaymentActionNeedsRefresh] =
     useState(false);
@@ -1474,6 +1808,116 @@ export default function OrderManagement() {
       );
     } finally {
       setPaymentActionLoading(false);
+    }
+  }
+
+  async function handleUpdateDelivery(
+    input: AdminOrderDeliveryUpdateInput,
+  ): Promise<boolean> {
+    if (
+      !selectedOrder ||
+      deliveryUpdateLoading ||
+      deliveryEventLoading ||
+      transitionLoading ||
+      paymentActionLoading ||
+      paymentActionNeedsRefresh
+    ) {
+      return false;
+    }
+
+    setDeliveryUpdateLoading(true);
+    setDeliveryActionMessage("");
+    setDetailError("");
+
+    try {
+      const response = await fetch(
+        `/api/admin/orders/${selectedOrder.id}/delivery`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          credentials: "same-origin",
+          cache: "no-store",
+          body: JSON.stringify(input),
+        },
+      );
+
+      if (!response.ok) {
+        throw new Error(await getErrorMessage(response));
+      }
+
+      const payload = (await response.json()) as {
+        detail: string;
+        order: AdminOrderDetail;
+      };
+
+      setSelectedOrder(payload.order);
+      setDeliveryActionMessage(payload.detail);
+      refreshOrders();
+      return true;
+    } catch (error) {
+      setDeliveryActionMessage(
+        error instanceof Error
+          ? error.message
+          : "Unable to update the delivery estimate.",
+      );
+      return false;
+    } finally {
+      setDeliveryUpdateLoading(false);
+    }
+  }
+
+  async function handleCreateDeliveryEvent(
+    input: AdminOrderDeliveryEventInput,
+  ): Promise<boolean> {
+    if (
+      !selectedOrder ||
+      deliveryUpdateLoading ||
+      deliveryEventLoading ||
+      transitionLoading ||
+      paymentActionLoading ||
+      paymentActionNeedsRefresh
+    ) {
+      return false;
+    }
+
+    setDeliveryEventLoading(true);
+    setDeliveryActionMessage("");
+    setDetailError("");
+
+    try {
+      const response = await fetch(
+        `/api/admin/orders/${selectedOrder.id}/delivery/events`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "same-origin",
+          cache: "no-store",
+          body: JSON.stringify(input),
+        },
+      );
+
+      if (!response.ok) {
+        throw new Error(await getErrorMessage(response));
+      }
+
+      const payload = (await response.json()) as {
+        detail: string;
+        order: AdminOrderDetail;
+      };
+
+      setSelectedOrder(payload.order);
+      setDeliveryActionMessage(payload.detail);
+      refreshOrders();
+      return true;
+    } catch (error) {
+      setDeliveryActionMessage(
+        error instanceof Error
+          ? error.message
+          : "Unable to record the delivery update.",
+      );
+      return false;
+    } finally {
+      setDeliveryEventLoading(false);
     }
   }
 
@@ -1836,6 +2280,8 @@ export default function OrderManagement() {
           onClose={() => {
             if (
               transitionLoading ||
+              deliveryUpdateLoading ||
+              deliveryEventLoading ||
               paymentActionLoading ||
               paymentActionNeedsRefresh
             ) return;
@@ -1846,6 +2292,11 @@ export default function OrderManagement() {
           transitionLoading={transitionLoading}
           onPaymentAction={handleDeliveryPaymentAction}
           onRefreshOrder={refreshSelectedOrder}
+          onUpdateDelivery={handleUpdateDelivery}
+          onCreateDeliveryEvent={handleCreateDeliveryEvent}
+          deliveryUpdateLoading={deliveryUpdateLoading}
+          deliveryEventLoading={deliveryEventLoading}
+          deliveryActionMessage={deliveryActionMessage}
           paymentActionLoading={paymentActionLoading}
           paymentActionNeedsRefresh={paymentActionNeedsRefresh}
           paymentActionMessage={paymentActionMessage}

@@ -81,6 +81,13 @@ class Order(TimeStampedModel):
     customer_name = models.CharField(max_length=200)
     customer_email = models.EmailField(blank=True)
     customer_phone = models.CharField(max_length=30)
+    customer_phone_normalized = models.CharField(
+        max_length=12,
+        blank=True,
+        default="",
+        db_index=True,
+        help_text="Normalized Kenyan mobile number used for customer order lookup.",
+    )
 
     fulfilment_method = models.CharField(
         max_length=20,
@@ -99,6 +106,26 @@ class Order(TimeStampedModel):
     # Preserve the selected delivery details as order-time snapshots.
     delivery_zone_name = models.CharField(max_length=120, blank=True)
     delivery_location_name = models.CharField(max_length=120, blank=True)
+
+    class DeliverySpeed(models.TextChoices):
+        STANDARD = "standard", "Standard"
+        EXPRESS = "express", "Express"
+
+    # Blank values preserve historical orders created before delivery tracking.
+    delivery_speed = models.CharField(
+        max_length=20,
+        choices=DeliverySpeed.choices,
+        blank=True,
+        default="",
+    )
+    estimated_delivery_start = models.DateField(
+        null=True,
+        blank=True,
+    )
+    estimated_delivery_end = models.DateField(
+        null=True,
+        blank=True,
+    )
 
     delivery_address = models.TextField(blank=True)
     delivery_instructions = models.TextField(blank=True)
@@ -274,6 +301,63 @@ class OrderStatusHistory(TimeStampedModel):
             f"{self.order.reference}: "
             f"{self.from_status} -> {self.to_status}"
         )
+
+class OrderDeliveryEvent(TimeStampedModel):
+    """Auditable, customer-visible delivery tracking event."""
+
+    class EventType(models.TextChoices):
+        ETA_UPDATED = "eta_updated", "Estimated arrival updated"
+        PREPARING = "preparing", "Preparing order"
+        DISPATCHED = "dispatched", "Dispatched"
+        ARRIVED_AT_DESTINATION = (
+            "arrived_at_destination",
+            "Arrived at destination",
+        )
+        READY_FOR_COLLECTION = (
+            "ready_for_collection",
+            "Ready for collection",
+        )
+        DELIVERED = "delivered", "Delivered"
+        COLLECTED = "collected", "Collected"
+
+    order = models.ForeignKey(
+        Order,
+        on_delete=models.CASCADE,
+        related_name="delivery_events",
+    )
+    event_type = models.CharField(
+        max_length=32,
+        choices=EventType.choices,
+    )
+    message = models.TextField()
+    estimated_delivery_start = models.DateField(
+        null=True,
+        blank=True,
+    )
+    estimated_delivery_end = models.DateField(
+        null=True,
+        blank=True,
+    )
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="order_delivery_events",
+    )
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        indexes = [
+            models.Index(
+                fields=["order", "created_at"],
+                name="order_deliv_event_created_idx",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.order.reference}: {self.get_event_type_display()}"
+
 
 class Payment(TimeStampedModel):
     """A single payment attempt made against a customer order."""

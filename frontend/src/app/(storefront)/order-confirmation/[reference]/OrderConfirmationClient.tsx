@@ -37,6 +37,20 @@ type CustomerOrder = {
   fulfilment_method: string;
   delivery_zone_name: string;
   delivery_location_name: string;
+  delivery_speed: string;
+  delivery_speed_label: string;
+  estimated_delivery_start: string | null;
+  estimated_delivery_end: string | null;
+  delivery_events: CustomerDeliveryEvent[];
+};
+
+type CustomerDeliveryEvent = {
+  event_type: string;
+  event_type_label: string;
+  message: string;
+  estimated_delivery_start: string | null;
+  estimated_delivery_end: string | null;
+  created_at: string;
 };
 
 type ApiMessage = {
@@ -70,6 +84,20 @@ function formatDate(value: string): string {
   return new Intl.DateTimeFormat("en-KE", {
     dateStyle: "medium",
     timeStyle: "short",
+  }).format(date);
+}
+
+function formatDeliveryDate(value: string | null): string {
+  if (!value) return "";
+
+  const date = new Date(`${value}T00:00:00`);
+
+  if (Number.isNaN(date.getTime())) {
+    return "Date unavailable";
+  }
+
+  return new Intl.DateTimeFormat("en-KE", {
+    dateStyle: "medium",
   }).format(date);
 }
 
@@ -415,6 +443,111 @@ export default function OrderConfirmationClient({
                 Status: {order.payment_status_label}
               </p>
             </div>
+          </div>
+        </section>
+
+        <section className="rounded-card border border-line bg-white p-5 shadow-soft sm:p-7">
+          <h2 className="font-display text-xl font-semibold text-brand-900">
+            Delivery tracking
+          </h2>
+
+          <div className="mt-4 grid gap-4 rounded-xl border border-line bg-sand/50 p-4 sm:grid-cols-2">
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-wide text-ink-soft">
+                Fulfilment method
+              </p>
+              <p className="mt-1 font-semibold text-brand-900">
+                {order.fulfilment_method === "delivery"
+                  ? "Delivery"
+                  : "Collection"}
+              </p>
+            </div>
+
+            {order.fulfilment_method === "delivery" && (
+              <div>
+                <p className="text-xs font-semibold uppercase tracking-wide text-ink-soft">
+                  Delivery speed
+                </p>
+                <p className="mt-1 font-semibold text-brand-900">
+                  {order.delivery_speed_label || "To be confirmed"}
+                </p>
+              </div>
+            )}
+
+            <div className="sm:col-span-2">
+              <p className="text-xs font-semibold uppercase tracking-wide text-ink-soft">
+                {order.fulfilment_method === "delivery"
+                  ? "Estimated arrival"
+                  : "Estimated collection readiness"}
+              </p>
+
+              {order.estimated_delivery_start &&
+              order.estimated_delivery_end ? (
+                <p className="mt-1 font-semibold text-brand-900">
+                  {formatDeliveryDate(order.estimated_delivery_start)}
+                  {order.estimated_delivery_start !==
+                    order.estimated_delivery_end &&
+                    ` – ${formatDeliveryDate(order.estimated_delivery_end)}`}
+                </p>
+              ) : order.estimated_delivery_start ? (
+                <p className="mt-1 font-semibold text-brand-900">
+                  {formatDeliveryDate(order.estimated_delivery_start)}
+                </p>
+              ) : (
+                <p className="mt-1 text-sm leading-6 text-ink-soft">
+                  The shop will update your estimated arrival once fulfilment
+                  arrangements have been confirmed.
+                </p>
+              )}
+            </div>
+          </div>
+
+          <div className="mt-6">
+            <h3 className="text-sm font-semibold text-brand-900">
+              Progress updates
+            </h3>
+
+            {order.delivery_events.length > 0 ? (
+              <ol className="mt-4 space-y-4">
+                {order.delivery_events.map((event, index) => (
+                  <li
+                    key={`${event.event_type}-${event.created_at}-${index}`}
+                    className="relative border-l-2 border-brand-200 pb-1 pl-5 last:border-transparent"
+                  >
+                    <span className="absolute -left-[7px] top-1 size-3 rounded-full border-2 border-white bg-brand-700" />
+
+                    <p className="text-sm font-semibold text-brand-900">
+                      {event.event_type_label}
+                    </p>
+
+                    <p className="mt-1 text-sm leading-6 text-ink-soft">
+                      {event.message}
+                    </p>
+
+                    <p className="mt-2 text-xs text-ink-soft">
+                      {formatDate(event.created_at)}
+                    </p>
+
+                    {(event.estimated_delivery_start ||
+                      event.estimated_delivery_end) && (
+                      <p className="mt-2 text-xs font-medium text-brand-800">
+                        Updated estimate:{" "}
+                        {formatDeliveryDate(event.estimated_delivery_start)}
+                        {event.estimated_delivery_end &&
+                          event.estimated_delivery_end !==
+                            event.estimated_delivery_start &&
+                          ` – ${formatDeliveryDate(event.estimated_delivery_end)}`}
+                      </p>
+                    )}
+                  </li>
+                ))}
+              </ol>
+            ) : (
+              <p className="mt-3 rounded-xl border border-line p-4 text-sm leading-6 text-ink-soft">
+                No delivery progress updates have been recorded yet. Your
+                updates will appear here as the shop processes your order.
+              </p>
+            )}
           </div>
         </section>
 

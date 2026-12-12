@@ -124,6 +124,8 @@ REST_FRAMEWORK = {
         "import": "20/min",
         "photo_import": "60/min",
         "token_refresh": "30/min",
+        "phone_otp_request": "3/m",
+        "phone_otp_verify": "10/m",
     },
 }
 

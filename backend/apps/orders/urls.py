@@ -5,6 +5,8 @@ from apps.orders.views import (
     StaffOrderDetailView,
     StaffOrderListView,
     StaffOrderTransitionView,
+    StaffOrderDeliveryUpdateView,
+    StaffOrderDeliveryEventCreateView,
 )
 from apps.orders.payment_views import (
     StaffDeliveryMpesaPaymentInitiationView,
@@ -21,6 +23,16 @@ urlpatterns = [
         "<int:pk>/",
         StaffOrderDetailView.as_view(),
         name="staff-order-detail",
+    ),
+    path(
+        "<int:pk>/delivery/",
+        StaffOrderDeliveryUpdateView.as_view(),
+        name="staff-order-delivery-update",
+    ),
+    path(
+        "<int:pk>/delivery/events/",
+        StaffOrderDeliveryEventCreateView.as_view(),
+        name="staff-order-delivery-event-create",
     ),
     path(
         "<int:pk>/transition/",

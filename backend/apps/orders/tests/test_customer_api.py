@@ -9,8 +9,11 @@ from apps.website.models import DeliveryLocation, DeliveryZone
 
 from apps.catalog.models import Category
 from apps.catalog.tests.helpers import make_product
-from apps.orders.models import Order, OrderItem, OrderStatusHistory
+from apps.orders.models import Order, OrderDeliveryEvent, OrderItem, OrderStatusHistory
 from apps.inventory.models import StockReservation
+from apps.accounts.models import CustomerPhoneSession
+from django.utils import timezone
+from datetime import timedelta
 
 
 pytestmark = pytest.mark.django_db
@@ -265,6 +268,42 @@ def test_guest_can_view_own_order_with_payment_access_token(
     assert response.status_code == 200
     assert response.data["reference"] == reference
     assert response.data["payment_timing"] == Order.PaymentTiming.UPFRONT
+
+
+
+def test_guest_can_view_customer_safe_delivery_events(
+    anon_client, product, customer_user
+):
+    checkout_response = post_checkout(
+        anon_client,
+        checkout_payload(product),
+    )
+    assert checkout_response.status_code == 201
+
+    reference = checkout_response.data["order"]["reference"]
+    token = checkout_response.data["payment_access_token"]
+    order = Order.objects.get(reference=reference)
+
+    OrderDeliveryEvent.objects.create(
+        order=order,
+        event_type=OrderDeliveryEvent.EventType.PREPARING,
+        message="Your order is being prepared.",
+        actor=customer_user,
+    )
+
+    response = anon_client.get(
+        f"{CUSTOMER_ORDERS_URL}{reference}/",
+        HTTP_X_ORDER_PAYMENT_TOKEN=token,
+    )
+
+    assert response.status_code == 200, response.data
+    assert len(response.data["delivery_events"]) == 1
+
+    event = response.data["delivery_events"][0]
+    assert event["event_type"] == OrderDeliveryEvent.EventType.PREPARING
+    assert event["message"] == "Your order is being prepared."
+    assert "actor" not in event
+    assert "actor_email" not in event
 
 
 def test_guest_cannot_view_order_without_payment_access_token(
@@ -568,3 +607,193 @@ def test_guest_can_view_order_with_payment_access_token(anon_client, product):
     assert response.status_code == 200
     assert response.data["reference"] == reference
     assert response.data["payment_timing"] == Order.PaymentTiming.UPFRONT
+
+
+PHONE_ORDER_LIST_URL = (
+    f"{CUSTOMER_ORDERS_URL}customer/phone/mine/"
+)
+
+
+@pytest.fixture
+def phone_session():
+    raw_token = "test-customer-phone-session-token"
+    session = CustomerPhoneSession.objects.create(
+        phone_number="254712345678",
+        email="phone-customer@example.com",
+        token_hash=hashlib.sha256(
+            raw_token.encode("utf-8")
+        ).hexdigest(),
+        expires_at=timezone.now() + timedelta(days=30),
+    )
+    return raw_token, session
+
+
+def make_phone_order(
+    phone,
+    name="Phone Customer",
+    email="phone-customer@example.com",
+):
+    return Order.objects.create(
+        customer_name=name,
+        customer_email=email,
+        customer_phone=phone,
+        customer_phone_normalized=phone,
+        delivery_address="Juja, Kenya",
+        payment_method=Order.PaymentMethod.MPESA,
+        subtotal=Decimal("100.00"),
+        delivery_fee=Decimal("75.00"),
+        delivery_fee_confirmed=True,
+        total_amount=Decimal("175.00"),
+    )
+
+
+def test_phone_session_lists_only_orders_for_its_phone(
+    anon_client,
+    phone_session,
+):
+    raw_token, _ = phone_session
+
+    own_order = make_phone_order("254712345678")
+    make_phone_order("254798765432", name="Different Customer")
+
+    response = anon_client.get(
+        PHONE_ORDER_LIST_URL,
+        HTTP_X_CUSTOMER_PHONE_SESSION=raw_token,
+    )
+
+    assert response.status_code == 200, response.data
+    assert response.data["count"] == 1
+    assert response.data["results"][0]["reference"] == own_order.reference
+
+
+def test_phone_session_cannot_access_orders_with_same_phone_but_different_email(
+    anon_client,
+    phone_session,
+):
+    raw_token, _ = phone_session
+
+    own_order = make_phone_order("254712345678")
+    other_order = make_phone_order(
+        "254712345678",
+        name="Different Email Customer",
+        email="different@example.com",
+    )
+
+    list_response = anon_client.get(
+        PHONE_ORDER_LIST_URL,
+        HTTP_X_CUSTOMER_PHONE_SESSION=raw_token,
+    )
+
+    assert list_response.status_code == 200, list_response.data
+    assert list_response.data["count"] == 1
+    assert list_response.data["results"][0]["reference"] == own_order.reference
+
+    detail_response = anon_client.get(
+        f"{CUSTOMER_ORDERS_URL}customer/phone/{other_order.reference}/",
+        HTTP_X_CUSTOMER_PHONE_SESSION=raw_token,
+    )
+
+    assert detail_response.status_code == 404
+
+
+def test_phone_session_can_view_own_order_detail(
+    anon_client,
+    phone_session,
+):
+    raw_token, _ = phone_session
+    order = make_phone_order("254712345678")
+
+    OrderDeliveryEvent.objects.create(
+        order=order,
+        event_type=OrderDeliveryEvent.EventType.PREPARING,
+        message="Your order is being prepared.",
+    )
+
+    response = anon_client.get(
+        f"{CUSTOMER_ORDERS_URL}customer/phone/{order.reference}/",
+        HTTP_X_CUSTOMER_PHONE_SESSION=raw_token,
+    )
+
+    assert response.status_code == 200, response.data
+    assert response.data["reference"] == order.reference
+    assert len(response.data["delivery_events"]) == 1
+    assert response.data["delivery_events"][0]["message"] == (
+        "Your order is being prepared."
+    )
+
+
+def test_phone_session_cannot_view_another_phone_order(
+    anon_client,
+    phone_session,
+):
+    raw_token, _ = phone_session
+    other_order = make_phone_order("254798765432")
+
+    response = anon_client.get(
+        f"{CUSTOMER_ORDERS_URL}customer/phone/{other_order.reference}/",
+        HTTP_X_CUSTOMER_PHONE_SESSION=raw_token,
+    )
+
+    assert response.status_code == 404
+
+
+def test_phone_order_history_requires_session(anon_client):
+    response = anon_client.get(PHONE_ORDER_LIST_URL)
+    assert response.status_code == 401
+
+
+def test_phone_order_history_rejects_invalid_session(anon_client):
+    response = anon_client.get(
+        PHONE_ORDER_LIST_URL,
+        HTTP_X_CUSTOMER_PHONE_SESSION="invalid-session",
+    )
+    assert response.status_code == 401
+
+
+def test_phone_order_history_rejects_expired_session(
+    anon_client,
+    phone_session,
+):
+    raw_token, session = phone_session
+    session.expires_at = timezone.now() - timedelta(seconds=1)
+    session.save(update_fields=["expires_at"])
+
+    response = anon_client.get(
+        PHONE_ORDER_LIST_URL,
+        HTTP_X_CUSTOMER_PHONE_SESSION=raw_token,
+    )
+
+    assert response.status_code == 401
+
+
+def test_phone_order_history_rejects_revoked_session(
+    anon_client,
+    phone_session,
+):
+    raw_token, session = phone_session
+    session.revoked_at = timezone.now()
+    session.save(update_fields=["revoked_at"])
+
+    response = anon_client.get(
+        PHONE_ORDER_LIST_URL,
+        HTTP_X_CUSTOMER_PHONE_SESSION=raw_token,
+    )
+
+    assert response.status_code == 401
+
+
+def test_phone_session_does_not_replace_guest_payment_token(
+    anon_client,
+    phone_session,
+):
+    raw_token, _ = phone_session
+    order = make_phone_order("254712345678")
+
+    # The phone session is deliberately not accepted by the existing
+    # guest order-detail endpoint.
+    response = anon_client.get(
+        f"{CUSTOMER_ORDERS_URL}{order.reference}/",
+        HTTP_X_CUSTOMER_PHONE_SESSION=raw_token,
+    )
+
+    assert response.status_code == 404

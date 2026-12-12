@@ -15,6 +15,7 @@ type SiteHeaderViewProps = {
 const navigation = [
   { label: "Home", href: "/" },
   { label: "Shop All", href: "/products" },
+  { label: "My Orders", href: "/my-orders" },
   { label: "Categories", href: "/#categories" },
 ];
 
@@ -54,6 +55,10 @@ export default function SiteHeaderView({ businessName, whatsappUrl }: SiteHeader
 
     if (href === "/#categories") {
       return pathname.startsWith("/products") && hasSelectedCategory;
+    }
+
+    if (href === "/my-orders") {
+      return pathname.startsWith("/my-orders");
     }
 
     return false;

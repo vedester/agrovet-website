@@ -121,12 +121,39 @@ export const adminOrderStatusHistorySchema = z.object({
   created_at: z.string(),
 });
 
+export const adminOrderDeliveryEventSchema = z.object({
+  id: z.number(),
+  event_type: z.enum([
+    "eta_updated",
+    "preparing",
+    "dispatched",
+    "arrived_at_destination",
+    "ready_for_collection",
+    "delivered",
+    "collected",
+  ]),
+  event_type_label: z.string(),
+  message: z.string(),
+  estimated_delivery_start: z.string().nullable(),
+  estimated_delivery_end: z.string().nullable(),
+  actor: z.number().nullable(),
+  actor_email: z.string().nullable(),
+  created_at: z.string(),
+});
+
 export const adminOrderDetailSchema = adminOrderListItemSchema.omit({
   item_count: true,
   review_age_level: true,
 }).extend({
   customer: z.number().nullable(),
   fulfilment_method: fulfilmentMethodSchema,
+  delivery_speed: z.union([
+    z.enum(["standard", "express"]),
+    z.literal(""),
+  ]),
+  estimated_delivery_start: z.string().nullable(),
+  estimated_delivery_end: z.string().nullable(),
+  delivery_events: z.array(adminOrderDeliveryEventSchema),
   delivery_address: z.string(),
   delivery_instructions: z.string(),
   seller_notes: z.string(),
@@ -169,6 +196,9 @@ export type AdminOrderItem = z.infer<typeof adminOrderItemSchema>;
 export type AdminOrderStatusHistory = z.infer<
   typeof adminOrderStatusHistorySchema
 >;
+export type AdminOrderDeliveryEvent = z.infer<
+  typeof adminOrderDeliveryEventSchema
+>;
 export type AdminOrderDetail = z.infer<typeof adminOrderDetailSchema>;
 export type AdminOrderPage = z.infer<typeof adminOrderPageSchema>;
 
@@ -188,13 +218,30 @@ export type OrderTransitionInput = {
   delivery_fee?: string;
 };
 
+export type AdminOrderDeliveryUpdateInput = {
+  delivery_speed: "standard" | "express" | "";
+  estimated_delivery_start: string | null;
+  estimated_delivery_end: string | null;
+};
+
+export type AdminOrderDeliveryEventInput = {
+  event_type:
+    | "preparing"
+    | "dispatched"
+    | "arrived_at_destination"
+    | "ready_for_collection"
+    | "delivered"
+    | "collected";
+  message: string;
+};
+
 async function requestOrdersBackend<T>(
   path: string,
   accessToken: string,
   schema: z.ZodType<T>,
   params: Record<string, string | number | undefined> = {},
   options: {
-    method?: "GET" | "POST";
+    method?: "GET" | "POST" | "PATCH";
     body?: unknown;
   } = {},
 ): Promise<T> {
@@ -310,6 +357,34 @@ export async function transitionAdminOrder(
   input: OrderTransitionInput,
 ): Promise<{ detail: string; order: AdminOrderDetail }> {
   const path = `${ORDERS_PATH}${orderId}/transition/`;
+
+  return withAdminAccessToken(path, (accessToken) =>
+    requestOrdersBackend(path, accessToken, transitionResponseSchema, {}, {
+      method: "POST",
+      body: input,
+    }),
+  );
+}
+
+export async function updateAdminOrderDelivery(
+  orderId: number,
+  input: AdminOrderDeliveryUpdateInput,
+): Promise<{ detail: string; order: AdminOrderDetail }> {
+  const path = `${ORDERS_PATH}${orderId}/delivery/`;
+
+  return withAdminAccessToken(path, (accessToken) =>
+    requestOrdersBackend(path, accessToken, transitionResponseSchema, {}, {
+      method: "PATCH",
+      body: input,
+    }),
+  );
+}
+
+export async function createAdminOrderDeliveryEvent(
+  orderId: number,
+  input: AdminOrderDeliveryEventInput,
+): Promise<{ detail: string; order: AdminOrderDetail }> {
+  const path = `${ORDERS_PATH}${orderId}/delivery/events/`;
 
   return withAdminAccessToken(path, (accessToken) =>
     requestOrdersBackend(path, accessToken, transitionResponseSchema, {}, {

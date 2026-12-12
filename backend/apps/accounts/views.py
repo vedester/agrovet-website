@@ -120,3 +120,119 @@ class CustomerMeView(RetrieveAPIView):
 
     def get_object(self):
         return self.request.user
+
+class PhoneOTPRequestView(APIView):
+    """Request an email OTP for phone-and-email order access."""
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "phone_otp_request"
+
+    def post(self, request):
+        from rest_framework import serializers
+
+        from .phone_otp import request_phone_otp
+
+        phone_number = request.data.get("phone_number", "")
+        raw_email = request.data.get("email", "")
+
+        if not isinstance(phone_number, str) or not phone_number.strip():
+            return Response(
+                {"detail": "Enter a valid Kenyan phone number and email address."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            email = serializers.EmailField(max_length=254).run_validation(
+                raw_email
+            )
+            request_phone_otp(
+                phone_number,
+                email,
+                ip_address=request.META.get("REMOTE_ADDR"),
+            )
+        except (ValueError, serializers.ValidationError):
+            return Response(
+                {"detail": "Enter a valid Kenyan phone number and email address."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        return Response(
+            {
+                "detail": (
+                    "If an order matches the supplied phone number and email "
+                    "address, a one-time code has been sent."
+                )
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class PhoneOTPVerifyView(APIView):
+    """Verify an email OTP and issue a phone-and-email order session."""
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "phone_otp_verify"
+
+    def post(self, request):
+        import re
+
+        from rest_framework import serializers
+
+        from .phone_otp import InvalidPhoneOTP, verify_phone_otp
+
+        phone_number = request.data.get("phone_number", "")
+        raw_email = request.data.get("email", "")
+        code = request.data.get("code", "")
+
+        if (
+            not isinstance(phone_number, str)
+            or not isinstance(code, str)
+            or not re.fullmatch(r"\\d{6}", code)
+        ):
+            return Response(
+                {"detail": "The phone number, email or verification code is invalid."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            email = serializers.EmailField(max_length=254).run_validation(
+                raw_email
+            )
+            token, normalized_phone = verify_phone_otp(
+                phone_number,
+                email,
+                code,
+            )
+        except (ValueError, InvalidPhoneOTP, serializers.ValidationError):
+            return Response(
+                {"detail": "The phone number, email or verification code is invalid."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        return Response(
+            {
+                "session_token": token,
+                "phone_number": normalized_phone,
+                "expires_in": 30 * 24 * 60 * 60,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class PhoneOTPLogoutView(APIView):
+    """Revoke the phone-only customer order session."""
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def post(self, request):
+        from .phone_otp import revoke_phone_session
+
+        revoke_phone_session(
+            request.headers.get("X-Customer-Phone-Session", "")
+        )
+        return Response(status=status.HTTP_204_NO_CONTENT)
